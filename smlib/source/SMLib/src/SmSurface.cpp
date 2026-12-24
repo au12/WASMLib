@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmSurface.cpp
@@ -51,6 +53,11 @@
 #include <SmCylinder.h>
 #include <SmSphere.h>
 #include <SmTorus.h>
+#include <SmAxis2Placement.h>
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
 #include <SmSTEPSurface.h>
 #include <SmSrfInVolume.h>
 #include <SmGap.h>
@@ -61,6 +68,11 @@
 #include <SmSurfaceDropCurve.h>
 #include <SmSurfaceSilhouette.h>
 #include <nurbs.h>
+
+// WASMLib: does a stretch reach to where the search ends? Told to the last digit (1e-16 apart where an edge starts at a knot of its curve), neither it nor
+// the one beside it, that has no length there and is left out, was the last: what was nearest at that end was given up, as better to be had next door
+static inline SmBoolean wl_Reaches(double dA, double dB)  // TRUE = dA <= dB, or as good as
+  { return dA <= dB || SM_ARE_SAME(dA, dB) ; }
 
 
 // GWC: Not yet ready to use  SM_TOLERANT_XSECT code
@@ -13988,10 +14000,10 @@ SmBoolean bDebugMe = FALSE ;
   aeVConts[1] = pBezPatch->m_eVCurveConts[1];
 
   // mark surface intersection boundary limits as discontinuous
-  if (m_crUVDomain.GetMin().x >= sSurfUVDomain.GetMin().x) aeUConts[0] = SM_CT_DISCONTINUOUS;
-  if (m_crUVDomain.GetMax().x <= sSurfUVDomain.GetMax().x) aeUConts[1] = SM_CT_DISCONTINUOUS;
-  if (m_crUVDomain.GetMin().y >= sSurfUVDomain.GetMin().y) aeVConts[0] = SM_CT_DISCONTINUOUS;
-  if (m_crUVDomain.GetMax().y <= sSurfUVDomain.GetMax().y) aeVConts[1] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(sSurfUVDomain.GetMin().x, m_crUVDomain.GetMin().x)) aeUConts[0] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(m_crUVDomain.GetMax().x, sSurfUVDomain.GetMax().x)) aeUConts[1] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(sSurfUVDomain.GetMin().y, m_crUVDomain.GetMin().y)) aeVConts[0] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(m_crUVDomain.GetMax().y, sSurfUVDomain.GetMax().y)) aeVConts[1] = SM_CT_DISCONTINUOUS;
 
   // when SurfaceLeafDomain is partially intersected by the IntersectionDomain
   if (!sSurfUVDomain.IsContainedBy(m_crUVDomain, SM_EFF_ZERO))
@@ -14005,8 +14017,8 @@ SmBoolean bDebugMe = FALSE ;
     }
 
   // mark curve intersection boundary limits as discontinuous
-  if (m_crInterval.GetMin() >= sCurveIvl.GetMin()) aeTConts[0] = SM_CT_DISCONTINUOUS;
-  if (m_crInterval.GetMax() <= sCurveIvl.GetMax()) aeTConts[1] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(sCurveIvl.GetMin(), m_crInterval.GetMin())) aeTConts[0] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(m_crInterval.GetMax(), sCurveIvl.GetMax())) aeTConts[1] = SM_CT_DISCONTINUOUS;
 
   // when CurveLeafDomain is partially intersected by the IntersectionDomain
   if (!sCurveIvl.IsContainedBy(m_crInterval, SM_EFF_ZERO))
@@ -17495,10 +17507,10 @@ SmBoolean bDebugMe = FALSE;
   aeUConts[1] = pBezPatch->m_eUCurveConts[1];
   aeVConts[0] = pBezPatch->m_eVCurveConts[0];
   aeVConts[1] = pBezPatch->m_eVCurveConts[1];
-  if (m_crUVDomain.GetMin().x >= sUVDomain.GetMin().x) aeUConts[0] = SM_CT_DISCONTINUOUS;
-  if (m_crUVDomain.GetMax().x <= sUVDomain.GetMax().x) aeUConts[1] = SM_CT_DISCONTINUOUS;
-  if (m_crUVDomain.GetMin().y >= sUVDomain.GetMin().y) aeVConts[0] = SM_CT_DISCONTINUOUS;
-  if (m_crUVDomain.GetMax().y <= sUVDomain.GetMax().y) aeVConts[1] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(sUVDomain.GetMin().x, m_crUVDomain.GetMin().x)) aeUConts[0] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(m_crUVDomain.GetMax().x, sUVDomain.GetMax().x)) aeUConts[1] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(sUVDomain.GetMin().y, m_crUVDomain.GetMin().y)) aeVConts[0] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(m_crUVDomain.GetMax().y, sUVDomain.GetMax().y)) aeVConts[1] = SM_CT_DISCONTINUOUS;
   if (!sUVDomain.IsContainedBy(m_crUVDomain, SM_EFF_ZERO))
     {
       sUVDomain.Intersect(m_crUVDomain,sUVDomain);
@@ -17507,8 +17519,8 @@ SmBoolean bDebugMe = FALSE;
       if (SM_ARE_SAME(sUVDomain.GetMax().y,sUVDomain.GetMin().y)) { return SM_SUCCESS; }
     }
 
-  if (m_crInterval.GetMin() >= sIvl.GetMin()) aeTConts[0] = SM_CT_DISCONTINUOUS;
-  if (m_crInterval.GetMax() <= sIvl.GetMax()) aeTConts[1] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(sIvl.GetMin(), m_crInterval.GetMin())) aeTConts[0] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(m_crInterval.GetMax(), sIvl.GetMax())) aeTConts[1] = SM_CT_DISCONTINUOUS;
   if (!sIvl.IsContainedBy(m_crInterval, SM_EFF_ZERO))
     {
       SER(sIvl.Intersect(m_crInterval,sIvl));
@@ -18130,10 +18142,10 @@ SmBoolean bDebugMe = FALSE;
   aeVConts[1] = pBezPatch->m_eVCurveConts[1];
 
   // mark intersection boundary limits as discontinuous
-  if (m_crUVDomain.GetMin().x >= sUVDomain.GetMin().x) { aeUConts[0] = SM_CT_DISCONTINUOUS; }
-  if (m_crUVDomain.GetMax().x <= sUVDomain.GetMax().x) { aeUConts[1] = SM_CT_DISCONTINUOUS; }
-  if (m_crUVDomain.GetMin().y >= sUVDomain.GetMin().y) { aeVConts[0] = SM_CT_DISCONTINUOUS; }
-  if (m_crUVDomain.GetMax().y <= sUVDomain.GetMax().y) { aeVConts[1] = SM_CT_DISCONTINUOUS; }
+  if (wl_Reaches(sUVDomain.GetMin().x, m_crUVDomain.GetMin().x)) { aeUConts[0] = SM_CT_DISCONTINUOUS; }
+  if (wl_Reaches(m_crUVDomain.GetMax().x, sUVDomain.GetMax().x)) { aeUConts[1] = SM_CT_DISCONTINUOUS; }
+  if (wl_Reaches(sUVDomain.GetMin().y, m_crUVDomain.GetMin().y)) { aeVConts[0] = SM_CT_DISCONTINUOUS; }
+  if (wl_Reaches(m_crUVDomain.GetMax().y, sUVDomain.GetMax().y)) { aeVConts[1] = SM_CT_DISCONTINUOUS; }
 
   // when SurfaceLeafDomain is partially intersected by the IntersectionDomain
   if (!sUVDomain.IsContainedBy(m_crUVDomain, SM_EFF_ZERO))
@@ -18929,6 +18941,302 @@ SmBoolean bDebugMe = FALSE ;
 
 } // end SmLSIGlobalSolver::IdenticalSolutions
 
+// WASMLib: where a straight line meets a ball, a cylinder, a cone or a ring, worked out instead of searched for.
+// SmSurface::GlobalLineIntersect finds a line's hits by closing in on them from the pieces its cache cuts the surface into,
+// and now and then loses one near the rim of the part it was asked about: a point in a pocket was then taken for one in the
+// material, as the ray's next hit was the outside of the part. These four have an answer of their own (a square root, or for
+// a ring the roots of a quartic), which can't be lost and takes a fraction of the time.
+namespace {
+/** the roots of c[0] + c[1] t + … + c[n] t^n between lo and hi, in order: its slope's roots part the stretch into pieces that
+ *  only rise or only fall, with one root each at most */
+void wl_Roots(const double * c, int n, double lo, double hi, std::vector<double> & rRoots)
+{
+  rRoots.clear() ;
+  while(n > 0 && c[n] == 0.0) { n-- ; }
+  if(n <= 0) { return ; }
+  if(n == 1) { const double t = -c[0] / c[1] ; if(t >= lo && t <= hi) { rRoots.push_back(t) ; } return ; }
+  double d[5] ;
+  for(int i=1; i<=n; i++) { d[i-1] = i * c[i] ; }
+  std::vector<double> sTurns ;
+  wl_Roots(d, n-1, lo, hi, sTurns) ;
+  sTurns.push_back(hi) ;
+  auto at = [&](double t) { double v = c[n] ; for(int i=n-1; i>=0; i--) { v = v * t + c[i] ; } return v ; } ;
+  double a = lo, fa = at(a) ;
+  for(double b : sTurns)
+    {
+      const double fb = at(b) ;
+      if(fa == 0.0) { rRoots.push_back(a) ; }
+      else if((fa < 0.0) != (fb < 0.0) && fb != 0.0)
+        {
+          double x = a, y = b, fx = fa ;
+          for(int i=0; i<200 && y - x > 1e-15 * (1.0 + smos_Fabs(x)); i++)
+            {
+              // a step along the slope where it stays between the two, else half way
+              double m = 0.5 * (x + y) ;
+              double v = d[n-1] ; for(int k=n-2; k>=0; k--) { v = v * m + d[k] ; }
+              const double fm = at(m), g = v != 0.0 ? m - fm / v : m ;
+              if((fm < 0.0) == (fx < 0.0)) { x = m ; fx = fm ; } else { y = m ; }
+              if(g > x && g < y)
+                {
+                  const double fg = at(g) ;
+                  if((fg < 0.0) == (fx < 0.0)) { x = g ; fx = fg ; } else { y = g ; }
+                }
+            }
+          rRoots.push_back(0.5 * (x + y)) ;
+        }
+      a = b ; fa = fb ;
+    }
+  if(fa == 0.0 && (rRoots.empty() || rRoots.back() != a)) { rRoots.push_back(a) ; }
+}
+
+} // namespace
+
+/** FALSE: not one of the four, or not to be told this way (a line that lies along the surface): search for it */
+SmBoolean wl_LineMeetsRound
+  (const SmSurface  * pSurface,
+   const SmExtent2d & crUVDomain,
+   const SmPoint3d  & crPoint,
+   const SmVector3d & crVector,
+   double             dTol,
+   SmSolutionArray  & rSolutions)
+{
+  // its own axes
+  SmAxis2Placement sPl ;
+  double dR = 0.0, dr = 0.0, dAngle = 0.0 ;
+  const int BALL = 0, CYLINDER = 1, CONE = 2, RING = 3 ;
+  int iKind ;
+  switch(pSurface->GetType())
+    {
+      case SmSphere_TYPE   : iKind = BALL     ; if(((const SmSphere   *)pSurface)->GetCanonical(sPl, dR)         != SM_SUCCESS) { return FALSE ; } break ;
+      case SmCylinder_TYPE : iKind = CYLINDER ; if(((const SmCylinder *)pSurface)->GetCanonical(sPl, dR)         != SM_SUCCESS) { return FALSE ; } break ;
+      case SmCone_TYPE     : iKind = CONE     ; if(((const SmCone     *)pSurface)->GetCanonical(sPl, dR, dAngle) != SM_SUCCESS) { return FALSE ; } break ;
+      case SmTorus_TYPE    : iKind = RING     ; if(((const SmTorus    *)pSurface)->GetCanonical(sPl, dR, dr)     != SM_SUCCESS) { return FALSE ; } break ;
+      case SmSurfOfRevolution_TYPE :
+        {
+          // (a straight line turned round an axis is a cone or a cylinder too, part of a circle a ring or a ball)
+          SmBSplineCurve * pProfile = NULL ;
+          SmPoint3d sAxisPoint, sLinePoint ;
+          SmVector3d sAxis, sLineVec ;
+          if(((const SmSurfOfRevolution *)pSurface)->GetCanonical(pProfile, sAxisPoint, sAxis) != SM_SUCCESS || pProfile == NULL)
+            { return FALSE ; }
+          sAxis.Unitize() ;
+          if(pProfile->IsLine(5, 1e-9, sLinePoint, sLineVec)) { iKind = CONE ; }
+          else
+            {
+              SmAxis2Placement sArc ;
+              double dArc = 0.0, a = 0.0, b = 0.0 ;
+              if(pProfile->GetNumberControlPoints() > 13 || !pProfile->IsArc(11, 1e-9, sArc, dArc, a, b)) { return FALSE ; }
+              // (a circle in one plane with the axis)
+              const SmVector3d w = sArc.GetOrigin() - sAxisPoint ;
+              if(smos_Fabs(sArc.GetZAxis().Dot(sAxis)) > 1e-9 || smos_Fabs(sArc.GetZAxis().Dot(w)) > 1e-9 * (1.0 + dArc)) { return FALSE ; }
+              const double h = w.Dot(sAxis) ;
+              sAxisPoint = sAxisPoint + h * sAxis ;
+              dR = (w - h * sAxis).Length() ; dr = dArc ;
+              if(dR < 1e-9 * (1.0 + dr)) { iKind = BALL ; dR = dArc ; dr = 0.0 ; } else { iKind = RING ; }
+            }
+          SmVector3d sX = smos_Fabs(sAxis.x) < 0.6 ? SmVector3d(1.0, 0.0, 0.0) : SmVector3d(0.0, 1.0, 0.0) ;
+          sX = sX - sX.Dot(sAxis) * sAxis ;
+          sX.Unitize() ;
+          sPl = SmAxis2Placement(sAxisPoint, sX, sAxis * sX) ;
+          break ;
+        }
+      default : return FALSE ;
+    }
+  const SmPoint3d  O = sPl.GetOrigin() ;
+  const SmVector3d X = sPl.GetXAxis(), Y = sPl.GetYAxis(), Z = sPl.GetZAxis() ;
+  auto wl_Local = [&](const SmVector3d & q) { return SmVector3d(q.Dot(X), q.Dot(Y), q.Dot(Z)) ; } ;
+
+  // which of U and V runs round the axis: tried in the middle of the part asked about
+  const double u0 = crUVDomain.GetMin().x, u1 = crUVDomain.GetMax().x, v0 = crUVDomain.GetMin().y, v1 = crUVDomain.GetMax().y ;
+  if(!(u1 > u0) || !(v1 > v0)) { return FALSE ; }
+  const SmPoint2d sMid(u0 + 0.4321 * (u1 - u0), v0 + 0.5678 * (v1 - v0)) ;
+  SmPoint3d sAt ; SmVector3d sDu, sDv ;
+  if(pSurface->Evaluate1stDerivatives(sMid, TRUE, TRUE, sAt, sDu, sDv) != SM_SUCCESS) { return FALSE ; }
+  const SmVector3d q0 = wl_Local(sAt - O), a0 = wl_Local(sDu), b0 = wl_Local(sDv) ;
+  const double dRho0 = std::hypot(q0.x, q0.y) ;
+  if(!(dRho0 > 0.0)) { return FALSE ; }
+  const double dRoundU = smos_Fabs(a0.y * q0.x - a0.x * q0.y) / dRho0, dRoundV = smos_Fabs(b0.y * q0.x - b0.x * q0.y) / dRho0 ;
+  const SmBoolean bURound = dRoundU > 0.99 * a0.Length() && dRoundV < 0.01 * b0.Length() ;
+  if(!bURound && !(dRoundV > 0.99 * b0.Length() && dRoundU < 0.01 * a0.Length())) { return FALSE ; }
+
+  // a cone's radius at each height, from two points of it (its angle's sign goes by which end is up)
+  double k = 0.0 ;
+  if(iKind == CONE)
+    {
+      const SmVector3d & along = bURound ? b0 : a0 ;
+      if(!(smos_Fabs(along.z) > 1e-9 * along.Length())) { return FALSE ; }
+      k = (along.x * q0.x + along.y * q0.y) / dRho0 / along.z ;
+      dR = dRho0 - k * q0.z ; // (at height 0)
+    }
+
+  // the line, a unit at a time
+  const double dLength = crVector.Length() ;
+  if(!(dLength > 0.0)) { return FALSE ; }
+  const SmVector3d p = wl_Local(crPoint - O), d = wl_Local(crVector) / dLength ;
+  std::vector<double> sT ;
+  if(iKind == RING)
+    {
+      // from the point nearest the middle, so that the numbers stay small
+      const double t0 = -p.Dot(d) ;
+      const SmVector3d q = p + t0 * d ;
+      const double S = dR + dr, C = q.LengthSquared() + dR * dR - dr * dr ;
+      if(q.Length() > S + dTol) { rSolutions.ReSet() ; return TRUE ; }
+      // (t² + C)² = 4R² (|q + t d|² without its z)
+      const double A = d.x * d.x + d.y * d.y, B = 2.0 * (q.x * d.x + q.y * d.y), D = q.x * q.x + q.y * q.y, F = 4.0 * dR * dR ;
+      const double c[5] = { C * C - F * D, -F * B, 2.0 * C - F * A, 0.0, 1.0 } ;
+      wl_Roots(c, 4, -1.001 * S, 1.001 * S, sT) ;
+      for(double & t : sT) { t += t0 ; }
+    }
+  else
+    {
+      double A, B, C ;
+      if(iKind == BALL)          { A = 1.0 ;                                      B = p.Dot(d) ;                                                    C = p.LengthSquared() - dR * dR ; }
+      else if(iKind == CYLINDER) { A = d.x * d.x + d.y * d.y ;                    B = p.x * d.x + p.y * d.y ;                                       C = p.x * p.x + p.y * p.y - dR * dR ; }
+      else                       { const double w = dR + k * p.z ;
+                                   A = d.x * d.x + d.y * d.y - k * k * d.z * d.z ; B = p.x * d.x + p.y * d.y - w * k * d.z ;                         C = p.x * p.x + p.y * p.y - w * w ; }
+      if(smos_Fabs(A) < 1e-9)
+        {
+          // along the axis, or one of a cone's own lines
+          if(smos_Fabs(B) < 1e-9 * (1.0 + smos_Fabs(dR))) { if(smos_Fabs(C) < 4.0 * dTol * (dR + dTol)) { return FALSE ; } rSolutions.ReSet() ; return TRUE ; }
+          if(iKind != CONE) { return FALSE ; }
+          sT.push_back(-0.5 * C / B) ;
+          if(A != 0.0) { return FALSE ; }
+        }
+      else
+        {
+          const double dDisc = B * B - A * C ;
+          if(dDisc < 0.0) { rSolutions.ReSet() ; return TRUE ; }
+          const double r = -(B + (B < 0.0 ? -1.0 : 1.0) * std::sqrt(dDisc)) ;
+          sT.push_back(r / A) ;
+          if(r != 0.0) { sT.push_back(C / r) ; } else { sT.push_back(r / A) ; }
+          std::sort(sT.begin(), sT.end()) ;
+        }
+      // (a cone's other half, beyond its tip)
+      if(iKind == CONE) { sT.erase(std::remove_if(sT.begin(), sT.end(), [&](double t) { return dR + k * (p.z + t * d.z) < 0.0 ; }), sT.end()) ; }
+    }
+
+  // where on the surface each is: closed in on from the middle, with the surface's own slopes
+  rSolutions.ReSet() ;
+  if(sT.empty()) { return TRUE ; }
+  const SmExtent2d sWhole = pSurface->GetNaturalUVDomain() ;
+  const double U0 = sWhole.GetMin().x, U1 = sWhole.GetMax().x, V0 = sWhole.GetMin().y, V1 = sWhole.GetMax().y ;
+  auto wl_Turn = [](double a) { return a - 2.0 * SM_PI * std::floor((a + SM_PI) / (2.0 * SM_PI)) ; } ; // to -180°..180°
+  auto wl_Along = [&](const SmVector3d & q) { const double rho = std::hypot(q.x, q.y) ; return iKind == BALL ? std::atan2(q.z, rho) : iKind == RING ? std::atan2(q.z, rho - dR) : q.z ; } ;
+  // (from end to end of the surface: a cylinder and a cone stop, the lines and circles above don't)
+  double dFrom = 0.0, dTo = 0.0 ;
+  if(iKind != RING && !sT.empty())
+    {
+      SmPoint3d e0, e1 ;
+      if(   pSurface->EvaluatePoint(bURound ? SmPoint2d(sMid.x, V0) : SmPoint2d(U0, sMid.y), e0) != SM_SUCCESS
+         || pSurface->EvaluatePoint(bURound ? SmPoint2d(sMid.x, V1) : SmPoint2d(U1, sMid.y), e1) != SM_SUCCESS)
+        { return FALSE ; }
+      dFrom = wl_Along(wl_Local(e0 - O)) ; dTo = wl_Along(wl_Local(e1 - O)) ;
+      if(dFrom > dTo) { std::swap(dFrom, dTo) ; }
+      const double dOver = iKind == BALL ? dTol / smos_Max(dR, dTol) : dTol ;
+      dFrom -= dOver ; dTo += dOver ;
+    }
+  // (all the way round the axis, and a ring's tube? or from one angle to another, and nothing beyond)
+  struct wl_Span
+  {
+    SmBoolean bAll ; double dMid, dHalf, dWay ;
+    double From(double a) const { a = (a - dMid) * dWay ; return a - 2.0 * SM_PI * std::floor((a + SM_PI) / (2.0 * SM_PI)) ; } // from its middle, -180 to 180 degrees
+  } ;
+  auto wl_SpanOf = [&](SmBoolean bAlongU, SmBoolean bTube, wl_Span & r) -> SmBoolean
+    {
+      auto at = [&](double x, SmPoint3d & e) { return pSurface->EvaluatePoint(bAlongU ? SmPoint2d(U0 + x * (U1 - U0), sMid.y) : SmPoint2d(sMid.x, V0 + x * (V1 - V0)), e) == SM_SUCCESS ; } ;
+      SmPoint3d e0, e1 ;
+      r.bAll = TRUE ; r.dMid = 0.0 ; r.dHalf = SM_PI ; r.dWay = 1.0 ;
+      if(!at(0.0, e0) || !at(1.0, e1)) { return FALSE ; }
+      if(e0.DistanceBetween(e1) < 1e-9 * (1.0 + dR + dr)) { return TRUE ; }
+      auto turn = [&](const SmPoint3d & e) { const SmVector3d q = wl_Local(e - O) ; return bTube ? wl_Along(q) : std::atan2(q.y, q.x) ; } ;
+      double a = turn(e0), dSum = 0.0 ; const double dStart = a ;
+      for(int i=1; i<=16; i++) { if(!at(i / 16.0, e1)) { return FALSE ; } const double b = turn(e1) ; dSum += wl_Turn(b - a) ; a = b ; }
+      r.bAll = FALSE ; r.dMid = dStart + 0.5 * dSum ; r.dHalf = 0.5 * smos_Fabs(dSum) ; r.dWay = dSum < 0.0 ? -1.0 : 1.0 ;
+      return r.dHalf > 1e-9 && r.dHalf < SM_PI - 1e-9 ;
+    } ;
+  wl_Span sRound, sTube ;
+  sTube.bAll = TRUE ; sTube.dMid = 0.0 ; sTube.dHalf = SM_PI ; sTube.dWay = 1.0 ;
+  if(!wl_SpanOf(bURound, FALSE, sRound) || (iKind == RING && !wl_SpanOf(!bURound, TRUE, sTube))) { return FALSE ; }
+  for(double t : sT)
+    {
+      const SmVector3d q = p + t * d ;
+      const double rho = std::hypot(q.x, q.y) ;
+      const double dWantRound = std::atan2(q.y, q.x), dWantAlong = wl_Along(q) ;
+      if(iKind != RING && (dWantAlong < dFrom || dWantAlong > dTo)) { continue ; }
+      if(!sRound.bAll && rho > dTol && smos_Fabs(sRound.From(dWantRound)) > sRound.dHalf + 1e-9 + dTol / rho) { continue ; }
+      // (a ring whose tube is wider than its hole: what's on the far side of the axis isn't on it)
+      if(iKind == RING && dr > dR && smos_Fabs(std::hypot(rho - dR, q.z) - dr) > 1e-6 * (1.0 + dr)) { continue ; }
+      if(!sTube.bAll && smos_Fabs(sTube.From(dWantAlong)) > sTube.dHalf + 1e-9 + dTol / smos_Max(dr, dTol)) { continue ; }
+      double u = sMid.x, v = sMid.y ;
+      SmBoolean bThere = FALSE ;
+      for(int i=0; i<24 && !bThere; i++)
+        {
+          SmPoint3d sP ;
+          if(pSurface->Evaluate1stDerivatives(SmPoint2d(u, v), TRUE, TRUE, sP, sDu, sDv) != SM_SUCCESS) { return FALSE ; }
+          const SmVector3d s = wl_Local(sP - O), du = wl_Local(sDu), dv = wl_Local(sDv) ;
+          const SmVector3d gap = q - s ;
+          if(gap.Length() < 1e-10 * (1.0 + dR + dr)) { bThere = TRUE ; break ; }
+          const double sr = std::hypot(s.x, s.y) ;
+          if(!(sr > 1e-12)) { return FALSE ; }
+          const SmVector3d & round = bURound ? du : dv, & along = bURound ? dv : du ;
+          const double dRound = (round.y * s.x - round.x * s.y) / (sr * sr) ; // how fast the angle turns
+          const double dOut = (along.x * s.x + along.y * s.y) / sr ;
+          const double dAlong =   iKind == BALL ? (along.z * sr - dOut * s.z) / (sr * sr + s.z * s.z)
+                                : iKind == RING ? (along.z * (sr - dR) - dOut * s.z) / ((sr - dR) * (sr - dR) + s.z * s.z)
+                                :                 along.z ;
+          if(!(smos_Fabs(dRound) > 0.0) || !(smos_Fabs(dAlong) > 0.0)) { return FALSE ; }
+          // (where it goes only part of the way: never the short way over the gap)
+          double dStepRound = (sRound.bAll ? wl_Turn(dWantRound - std::atan2(s.y, s.x)) : sRound.dWay * (sRound.From(dWantRound) - sRound.From(std::atan2(s.y, s.x)))) / dRound ;
+          double dStepAlong = (iKind != RING ? dWantAlong - wl_Along(s) : sTube.bAll ? wl_Turn(dWantAlong - wl_Along(s)) : sTube.dWay * (sTube.From(dWantAlong) - sTube.From(wl_Along(s)))) / dAlong ;
+          if(rho < 1e-9 * (1.0 + dR)) { dStepRound = 0.0 ; } // (on the axis: any angle)
+          double du1 = bURound ? dStepRound : dStepAlong, dv1 = bURound ? dStepAlong : dStepRound ;
+          u += du1 ; v += dv1 ;
+          // over the seam and in again on the other side; not past an open end
+          const SmBoolean bAllAlong = iKind == RING && sTube.bAll, bRoundU = bURound ? sRound.bAll : bAllAlong, bRoundV = bURound ? bAllAlong : sRound.bAll ;
+          if(u < U0) { u = bRoundU ? (u + (U1 - U0) > U0 ? u + (U1 - U0) : U1) : (i < 20 ? U0 + 1e-9 * (U1 - U0) : u) ; }
+          if(u > U1) { u = bRoundU ? (u - (U1 - U0) < U1 ? u - (U1 - U0) : U0) : (i < 20 ? U1 - 1e-9 * (U1 - U0) : u) ; }
+          if(v < V0) { v = bRoundV ? (v + (V1 - V0) > V0 ? v + (V1 - V0) : V1) : (i < 20 ? V0 + 1e-9 * (V1 - V0) : v) ; }
+          if(v > V1) { v = bRoundV ? (v - (V1 - V0) < V1 ? v - (V1 - V0) : V0) : (i < 20 ? V1 - 1e-9 * (V1 - V0) : v) ; }
+        }
+      if(!bThere) { return FALSE ; }
+      // in the part asked about? (a point on the seam is at both ends of it)
+      const double tu = dTol / smos_Max(sDu.Length(), 1e-12), tv = dTol / smos_Max(sDv.Length(), 1e-12) ;
+      const SmBoolean bAllU = bURound ? sRound.bAll : iKind == RING && sTube.bAll, bAllV = bURound ? iKind == RING && sTube.bAll : sRound.bAll ;
+      if(bAllU) { if(u < u0 - tu && smos_Fabs(u + (U1 - U0) - u1) <= tu) { u = u1 ; } else if(u > u1 + tu && smos_Fabs(u - (U1 - U0) - u0) <= tu) { u = u0 ; } }
+      if(bAllV) { if(v < v0 - tv && smos_Fabs(v + (V1 - V0) - v1) <= tv) { v = v1 ; } else if(v > v1 + tv && smos_Fabs(v - (V1 - V0) - v0) <= tv) { v = v0 ; } }
+      if(u < u0 - tu || u > u1 + tu || v < v0 - tv || v > v1 + tv) { continue ; }
+      SmSolution sSol ;
+      sSol.m_eSolutionType = SM_ST_SINGLE_VALUE ;
+      sSol.m_vStart[0] = t / dLength ;
+      sSol.m_vStart[1] = smos_Min(smos_Max(u, u0), u1) ;
+      sSol.m_vStart[2] = smos_Min(smos_Max(v, v0), v1) ;
+      sSol.m_vStart.m_dSolutionValue = 0.0 ;
+      rSolutions.Add(sSol) ;
+    }
+  return TRUE ;
+} // end wl_LineMeetsRound
+
+/** can no hit of a line on it be missed? (a flat face, or one of those above: anything else is searched) */
+SmBoolean wl_HitsWorkedOut(const SmSurface * pSurface)
+{
+  if(pSurface == NULL) { return FALSE ; }
+  switch(pSurface->GetType())
+    {
+      case SmPlane_TYPE : case SmSphere_TYPE : case SmCylinder_TYPE : case SmCone_TYPE : case SmTorus_TYPE : return TRUE ;
+      case SmSurfOfRevolution_TYPE :
+        {
+          SmBSplineCurve * pProfile = NULL ;
+          SmPoint3d sPoint ;
+          SmVector3d sAxis ;
+          SmAxis2Placement sArc ;
+          double r = 0.0, a = 0.0, b = 0.0 ;
+          if(((const SmSurfOfRevolution *)pSurface)->GetCanonical(pProfile, sPoint, sAxis) != SM_SUCCESS || pProfile == NULL || pProfile->GetNumberControlPoints() > 13) { return FALSE ; }
+          return pProfile->IsLine(5, 1e-9, sPoint, sAxis) || pProfile->IsArc(11, 1e-9, sArc, r, a, b) ;
+        }
+      default : return FALSE ;
+    }
+}
+
 /*******************************************************************//**
 PURPOSE: This method intersects a line with a surface.
 
@@ -19019,6 +19327,40 @@ SmBoolean bDebugMe = FALSE ;
           rSolution.m_vEnd.m_adParameters[0] /= dScale ;
         }
     } // end iter every solution
+
+  // WASMLib: about one line in twenty thousand comes back a hit short on a ball, a cylinder, a cone or a ring. Those can be
+  // worked out: one that is well inside both the line and the surface, runs through the skin and not along it, and isn't
+  // among those found, is put in.
+  {
+    SmSolutionArray sExact ;
+    if(wl_LineMeetsRound(this, crUVDomain, crLinePoint, crLineVector, 0.0, sExact))
+      {
+        const double dLength = crLineVector.Length() ;
+        for(ii=0; ii<sExact.GetSize(); ii++)
+          {
+            const double t = sExact[ii].m_vStart[0] ;
+            if(   (cpOptLineInterval != NULL && (t <= cpOptLineInterval->GetMin() || t >= cpOptLineInterval->GetMax()))
+               || (bFireRay && t <= 0.0))
+              { continue ; }
+            SmBoolean bHave = FALSE ;
+            for(jj=0; jj<rSolutions.GetSize() && !bHave; jj++)
+              {
+                const double a = rSolutions[jj].m_vStart[0], b = rSolutions[jj].m_eSolutionType == SM_ST_RANGE_OF_VALUES ? (double)rSolutions[jj].m_vEnd[0] : a ;
+                const double dSlack = smos_Max(10.0 * dDistanceTolerance, 1e-6) / dLength ;
+                bHave = t >= smos_Min(a, b) - dSlack && t <= smos_Max(a, b) + dSlack ;
+              }
+            if(bHave) { continue ; }
+            SmPoint3d  sP ;
+            SmVector3d sDu, sDv ;
+            if(Evaluate1stDerivatives(SmPoint2d(sExact[ii].m_vStart[1], sExact[ii].m_vStart[2]), TRUE, TRUE, sP, sDu, sDv) != SM_SUCCESS) { continue ; }
+            const SmVector3d sN = sDu * sDv ;
+            if(smos_Fabs(sN.Dot(crLineVector)) < 0.02 * sN.Length() * dLength) { continue ; }
+            ULONG lAt = 0 ;
+            while(lAt < rSolutions.GetSize() && rSolutions[lAt].m_vStart[0] < t) { lAt++ ; }
+            rSolutions.InsertAt(lAt, sExact[ii]) ;
+          }
+      }
+  }
 
 #ifdef SM_DEBUG_CODE
   if(bDebugMe)
@@ -19729,10 +20071,10 @@ SmBoolean bDebugMe = FALSE ;
   aeUConts[1] = pBezPatch->m_eUCurveConts[1];
   aeVConts[0] = pBezPatch->m_eVCurveConts[0];
   aeVConts[1] = pBezPatch->m_eVCurveConts[1];
-  if (m_crUVDomain.GetMin().x >= sUVDomain.GetMin().x) aeUConts[0] = SM_CT_DISCONTINUOUS;
-  if (m_crUVDomain.GetMax().x <= sUVDomain.GetMax().x) aeUConts[1] = SM_CT_DISCONTINUOUS;
-  if (m_crUVDomain.GetMin().y >= sUVDomain.GetMin().y) aeVConts[0] = SM_CT_DISCONTINUOUS;
-  if (m_crUVDomain.GetMax().y <= sUVDomain.GetMax().y) aeVConts[1] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(sUVDomain.GetMin().x, m_crUVDomain.GetMin().x)) aeUConts[0] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(m_crUVDomain.GetMax().x, sUVDomain.GetMax().x)) aeUConts[1] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(sUVDomain.GetMin().y, m_crUVDomain.GetMin().y)) aeVConts[0] = SM_CT_DISCONTINUOUS;
+  if (wl_Reaches(m_crUVDomain.GetMax().y, sUVDomain.GetMax().y)) aeVConts[1] = SM_CT_DISCONTINUOUS;
 
   // Do interval tests and reject if disjoint or adjust
   // if sUVDomain is not completely inside of m_crUVDomain
@@ -20336,6 +20678,308 @@ SmBoolean bDebugMe = FALSE ;
 
 } // end SmSurface::GlobalPointSolve_0
 
+// WASMLib: where two surfaces cross, the crossing can't just stop: it runs to the edge of one of them or comes back to where
+// it began. SmAdvSurfaceIntersector now and then loses a stretch of a loop (about one pair in three thousand of balls,
+// rods and rings), and the boolean then has a gap to run through: faces were kept that should have gone, without a word.
+// The curves it gives are looked over here, and one that ends in the open is followed on, a step at a time along both
+// surfaces, to the edge or to the next loose end.
+namespace {
+struct wl_Side
+{
+  const SmSurface * pS ;
+  SmExtent2d        sFace, sWhole ;        // the part asked about, and all of it
+  SmBoolean         abRound[2] ;           // does it go round in U, in V (and all the way in the part asked about)?
+  SmPoint2d         sUV ;
+  SmPoint3d         sP ;
+  SmVector3d        sDu, sDv, sN ;
+
+  void Init(const SmSurface & crS, const SmExtent2d & crDomain)
+    {
+      pS = &crS ; sFace = crDomain ; sWhole = crS.GetNaturalUVDomain() ;
+      for(int k=0; k<2; k++)
+        {
+          const double w = sWhole.GetMax()[k] - sWhole.GetMin()[k] ;
+          abRound[k] =    crS.IsClosed(sWhole, k == 0 ? SM_SP_U : SM_SP_V)
+                       && smos_Fabs(sFace.GetMin()[k] - sWhole.GetMin()[k]) < 1e-9*w && smos_Fabs(sFace.GetMax()[k] - sWhole.GetMax()[k]) < 1e-9*w ;
+        }
+    }
+  // to a place on it: round the seam where it goes round, no further than its end elsewhere (FALSE: that's past the end)
+  SmBoolean Go(SmPoint2d q)
+    {
+      SmBoolean bOn = TRUE ;
+      for(int k=0; k<2; k++)
+        {
+          const double a = sWhole.GetMin()[k], b = sWhole.GetMax()[k] ;
+          if(abRound[k]) { while(q[k] < a) { q[k] += b - a ; } while(q[k] > b) { q[k] -= b - a ; } }
+          else if(q[k] < a) { bOn = q[k] > a - 1e-12*(b - a) ; q[k] = a ; }
+          else if(q[k] > b) { bOn = q[k] < b + 1e-12*(b - a) ; q[k] = b ; }
+        }
+      sUV = q ;
+      if(pS->Evaluate1stDerivatives(sUV, TRUE, TRUE, sP, sDu, sDv) != SM_SUCCESS) { return FALSE ; }
+      sN = sDu * sDv ;
+      if(!(sN.Length() > 1e-14)) { return FALSE ; }
+      sN.Unitize() ;
+      return bOn ;
+    }
+  // how far (in space) from the nearest end of the part asked about; less than nothing when it's outside
+  double ToEdge() const
+    {
+      double d = 1e30 ;
+      for(int k=0; k<2; k++)
+        {
+          if(abRound[k]) { continue ; }
+          const double l = k == 0 ? sDu.Length() : sDv.Length() ;
+          d = smos_Min(d, smos_Min(sUV[k] - sFace.GetMin()[k], sFace.GetMax()[k] - sUV[k]) * l) ;
+        }
+      return d ;
+    }
+} ;
+
+/** x of A x = b, four by four (FALSE: no one answer) */
+SmBoolean wl_Solve4(double A[4][5])
+{
+  for(int c=0; c<4; c++)
+    {
+      int p = c ;
+      for(int r=c+1; r<4; r++) { if(smos_Fabs(A[r][c]) > smos_Fabs(A[p][c])) { p = r ; } }
+      if(!(smos_Fabs(A[p][c]) > 1e-14)) { return FALSE ; }
+      if(p != c) { for(int k=0; k<5; k++) { std::swap(A[p][k], A[c][k]) ; } }
+      for(int r=0; r<4; r++)
+        {
+          if(r == c) { continue ; }
+          const double f = A[r][c] / A[c][c] ;
+          for(int k=c; k<5; k++) { A[r][k] -= f * A[c][k] ; }
+        }
+    }
+  for(int c=0; c<4; c++) { A[c][4] /= A[c][c] ; }
+  return TRUE ;
+}
+
+/** from where a and b are, h along: the point of both surfaces that lies that far on in the direction t */
+SmBoolean wl_StepAlong(wl_Side & a, wl_Side & b, const SmVector3d & t, double h)
+{
+  const SmPoint3d sFrom = a.sP ;
+  for(int i=0; i<30; i++)
+    {
+      const SmVector3d g = a.sP - b.sP ;
+      const double     e = (a.sP - sFrom).Dot(t) - h ;
+      if(g.Length() + smos_Fabs(e) < 1e-11 * (1.0 + sFrom.GetMaxDimension())) { return i > 0 ; }
+      double A[4][5] ;
+      for(int k=0; k<3; k++) { A[k][0] = a.sDu[k] ; A[k][1] = a.sDv[k] ; A[k][2] = -b.sDu[k] ; A[k][3] = -b.sDv[k] ; A[k][4] = -g[k] ; }
+      A[3][0] = a.sDu.Dot(t) ; A[3][1] = a.sDv.Dot(t) ; A[3][2] = 0.0 ; A[3][3] = 0.0 ; A[3][4] = -e ;
+      // (each unknown in millimetres, so that none looks like nothing)
+      const double w[4] = { smos_Max(a.sDu.Length(), 1e-12), smos_Max(a.sDv.Length(), 1e-12), smos_Max(b.sDu.Length(), 1e-12), smos_Max(b.sDv.Length(), 1e-12) } ;
+      for(int r=0; r<4; r++) { for(int c=0; c<4; c++) { A[r][c] /= w[c] ; } }
+      if(!wl_Solve4(A)) { return FALSE ; }
+      const SmPoint2d qa(a.sUV.x + A[0][4]/w[0], a.sUV.y + A[1][4]/w[1]), qb(b.sUV.x + A[2][4]/w[2], b.sUV.y + A[3][4]/w[3]) ;
+      const SmBoolean bA = a.Go(qa), bB = b.Go(qb) ;
+      if((!bA || !bB) && i > 12) { return FALSE ; }
+      if(a.sN.Length() < 0.5 || b.sN.Length() < 0.5) { return FALSE ; }
+    }
+  return FALSE ;
+}
+
+struct wl_End { ULONG lCurve ; SmBoolean bLast ; SmPoint3d sP ; SmVector3d sOut ; SmBoolean bUsed ; } ;
+
+SmStatus wl_CarryOn
+  (const SmContext    & crContext,
+   const SmSurface    & crS1, const SmExtent2d & crD1,
+   const SmSurface    & crS2, const SmExtent2d & crD2,
+   SmTArray<SmCurve*> & rCurves,
+   SmTArray<SmCurve*> * pUV1, SmTArray<SmCurve*> * pUV2,
+   SmTArray<SmTsectCurveType> * pTypes,
+   SmTArray<double>   * pDeviations)
+{
+  const double dNear = 5e-3 ; // (what counts as the same place: the curves are good to about a thousandth)
+
+  // a place where the two are said to touch, and one of them isn't there at all (up to 3 mm off): it isn't one
+  for(ULONG ii=rCurves.GetSize(); pTypes != NULL && ii-- > 0; )
+    {
+      if(ii >= pTypes->GetSize() || (*pTypes)[ii] != SM_TC_TOUCHING || rCurves[ii] == NULL) { continue ; }
+      SmPoint3d sP, sQ ;
+      if(rCurves[ii]->EvaluatePoint(rCurves[ii]->GetNaturalInterval().Evaluate(0.5), sP) != SM_SUCCESS) { continue ; }
+      SmBoolean bOff = FALSE ;
+      for(int k=0; k<2 && !bOff; k++)
+        {
+          const SmSurface & rS = k == 0 ? crS1 : crS2 ;
+          SmBoolean bFound = FALSE, bMany = FALSE ;
+          SmPoint2d uv ;
+          double    d = 0.0 ;
+          bOff = rS.DropPoint(sP, rS.GetNaturalUVDomain(), NULL, bFound, uv, d, bMany) == SM_SUCCESS && bFound && d > dNear ;
+        }
+      if(!bOff) { continue ; }
+      delete rCurves[ii] ;
+      rCurves.RemoveAt(ii) ;
+      if(pUV1 != NULL && ii < pUV1->GetSize()) { delete (*pUV1)[ii] ; pUV1->RemoveAt(ii) ; }
+      if(pUV2 != NULL && ii < pUV2->GetSize()) { delete (*pUV2)[ii] ; pUV2->RemoveAt(ii) ; }
+      pTypes->RemoveAt(ii) ;
+      if(pDeviations != NULL && ii < pDeviations->GetSize()) { pDeviations->RemoveAt(ii) ; }
+    }
+
+  const ULONG lCount = rCurves.GetSize() ;
+  if(lCount == 0 || lCount > 200) { return SM_SUCCESS ; }
+
+  // every end that isn't at the start of another, or its own
+  std::vector<wl_End> sEnds ;
+  for(ULONG ii=0; ii<lCount; ii++)
+    {
+      if(rCurves[ii] == NULL || (pTypes != NULL && ii < pTypes->GetSize() && (*pTypes)[ii] != SM_TC_CROSSING && (*pTypes)[ii] != SM_TC_NEAR_TANGENT))
+        { continue ; }
+      const SmExtent1d sIvl = rCurves[ii]->GetNaturalInterval() ;
+      SmVector3d sA[2], sB[2] ;
+      if(   rCurves[ii]->Evaluate(sIvl.GetMin(), 1, TRUE , sA) != SM_SUCCESS
+         || rCurves[ii]->Evaluate(sIvl.GetMax(), 1, FALSE, sB) != SM_SUCCESS)
+        { continue ; }
+      if((sA[0] - sB[0]).Length() < dNear) { continue ; }
+      wl_End e0 = { ii, FALSE, SmPoint3d(sA[0].x, sA[0].y, sA[0].z), -sA[1], FALSE }, e1 = { ii, TRUE, SmPoint3d(sB[0].x, sB[0].y, sB[0].z), sB[1], FALSE } ;
+      sEnds.push_back(e0) ;
+      sEnds.push_back(e1) ;
+    }
+  std::vector<wl_End> sLoose ;
+  for(size_t i=0; i<sEnds.size(); i++)
+    {
+      SmBoolean bMet = FALSE ;
+      for(size_t j=0; j<sEnds.size() && !bMet; j++) { bMet = i != j && (sEnds[i].sP - sEnds[j].sP).Length() < dNear ; }
+      if(!bMet) { sLoose.push_back(sEnds[i]) ; }
+    }
+  if(sLoose.empty()) { return SM_SUCCESS ; }
+
+  // of those, the ones in the open: not at the edge of either surface, nor where the two touch, nor on another curve
+  wl_Side a, b ;
+  a.Init(crS1, crD1) ;
+  b.Init(crS2, crD2) ;
+  auto wl_Put = [&](wl_Side & s, const SmPoint3d & p) -> SmBoolean
+    {
+      SmBoolean bFound = FALSE, bMany = FALSE ;
+      SmPoint2d uv ;
+      double    d = 0.0 ;
+      if(s.pS->DropPoint(p, s.sWhole, NULL, bFound, uv, d, bMany) != SM_SUCCESS || !bFound) { return FALSE ; }
+      return s.Go(uv) && (s.sP - p).Length() < dNear ;
+    } ;
+  std::vector<std::pair<wl_Side, wl_Side> > sAt(sLoose.size()) ;
+  std::vector<int> sOpen ;
+  for(size_t i=0; i<sLoose.size(); i++)
+    {
+      if(!wl_Put(a, sLoose[i].sP) || !wl_Put(b, sLoose[i].sP)) { continue ; }
+      sAt[i] = std::make_pair(a, b) ;
+      if(a.ToEdge() < dNear || b.ToEdge() < dNear || (a.sN * b.sN).Length() < 1e-3) { continue ; }
+      SmBoolean bOnOther = FALSE ;
+      for(ULONG ii=0; ii<lCount && !bOnOther; ii++)
+        {
+          if(ii == sLoose[i].lCurve || rCurves[ii] == NULL) { continue ; }
+          SmBoolean bFound = FALSE ;
+          double t = 0.0, d = 0.0 ;
+          bOnOther = rCurves[ii]->DropPoint(rCurves[ii]->GetNaturalInterval(), sLoose[i].sP, NULL, dNear, NULL, bFound, t, d) == SM_SUCCESS && bFound && d < dNear ;
+        }
+      if(!bOnOther) { sOpen.push_back((int)i) ; }
+    }
+
+  double dSize = 0.1 ;
+  for(ULONG ii=0; ii<lCount; ii++) { SmExtent3d sOne ; if(rCurves[ii] != NULL && rCurves[ii]->CalculateBoundingBox(rCurves[ii]->GetNaturalInterval(), &sOne) == SM_SUCCESS) { dSize = smos_Max(dSize, sOne.GetSize().Length()) ; } }
+
+  for(size_t oi=0; oi<sOpen.size(); oi++)
+    {
+      wl_End & rFrom = sLoose[sOpen[oi]] ;
+      if(rFrom.bUsed) { continue ; }
+      a = sAt[sOpen[oi]].first ;
+      b = sAt[sOpen[oi]].second ;
+      // (exactly onto both to start with)
+      std::vector<SmPoint3d> sPts ;
+      sPts.push_back(rFrom.sP) ;
+      SmVector3d t = a.sN * b.sN ;
+      t.Unitize() ;
+      if(t.Dot(rFrom.sOut) < 0.0) { t = -t ; }
+      const SmVector3d sFirst = t ;
+      SmVector3d sLast = t ;
+      double h = 0.005 * dSize ;
+      SmBoolean bDone = FALSE ;
+      wl_End * pTo = NULL ;
+      for(int iStep=0; iStep<6000 && !bDone; iStep++)
+        {
+          // a loose end just ahead?
+          for(size_t j=0; j<sLoose.size() && !bDone; j++)
+            {
+              wl_End & rTo = sLoose[j] ;
+              if(&rTo == &rFrom && iStep < 8) { continue ; }
+              if(rTo.bUsed) { continue ; }
+              const SmVector3d g = rTo.sP - a.sP ;
+              const double dAhead = g.Dot(t) ;
+              if(dAhead > -0.2*h && dAhead <= 1.3*h && (g - dAhead * t).Length() < 0.15*h + 1e-6 && rTo.sOut.Dot(t) <= 0.0)
+                {
+                  if(g.Length() < 0.25*h && sPts.size() > 2) { sPts.pop_back() ; }
+                  sPts.push_back(rTo.sP) ;
+                  sLast = -rTo.sOut ;
+                  sLast.Unitize() ;
+                  rTo.bUsed = TRUE ;
+                  pTo = &rTo ;
+                  bDone = TRUE ;
+                }
+            }
+          if(bDone) { break ; }
+          const wl_Side a0 = a, b0 = b ;
+          SmBoolean bOn = wl_StepAlong(a, b, t, h) ;
+          SmVector3d t1 = a.sN * b.sN ;
+          const double dSin = t1.Length() ;
+          if(bOn && dSin > 1e-5) { t1 = t1 / dSin ; if(t1.Dot(t) < 0.0) { t1 = -t1 ; } }
+          if(bOn && dSin <= 1e-5) { bOn = FALSE ; }
+          // too much of a turn: a shorter step
+          if(bOn && t1.Dot(t) < 0.9985 && h > 1e-6 * dSize) { a = a0 ; b = b0 ; h *= 0.5 ; continue ; }
+          if(!bOn || a.ToEdge() < 0.0 || b.ToEdge() < 0.0)
+            {
+              // over an edge, then: as far as it goes
+              double lo = 0.0, hi = h ;
+              wl_Side sA = a0, sB = b0 ;
+              for(int k=0; k<48; k++)
+                {
+                  const double m = 0.5 * (lo + hi) ;
+                  a = a0 ; b = b0 ;
+                  if(wl_StepAlong(a, b, t, m) && a.ToEdge() >= -1e-12 && b.ToEdge() >= -1e-12) { lo = m ; sA = a ; sB = b ; } else { hi = m ; }
+                }
+              a = sA ; b = sB ;
+              if(smos_Min(a.ToEdge(), b.ToEdge()) > dNear) { break ; } // (not an edge: it can't be followed)
+              t1 = a.sN * b.sN ;
+              t1.Unitize() ;
+              if(t1.Dot(t) < 0.0) { t1 = -t1 ; }
+              if((a.sP - sPts.back()).Length() > 1e-6) { if((a.sP - sPts.back()).Length() < 0.1*h && sPts.size() > 1) { sPts.pop_back() ; } sPts.push_back(a.sP) ; }
+              sLast = t1 ;
+              bDone = TRUE ;
+              break ;
+            }
+          sPts.push_back(a.sP) ;
+          if(t1.Dot(t) > 0.99985) { h = smos_Min(h * 1.5, 0.02 * dSize) ; }
+          t = t1 ;
+        }
+      if(!bDone || sPts.size() < 2) { continue ; }
+      rFrom.bUsed = TRUE ;
+
+      // a curve through them, and not one that's there already
+      SmTArray<SmPoint3d> sPoints ;
+      double dLength = 0.0 ;
+      for(size_t k=0; k<sPts.size(); k++) { sPoints.Add(sPts[k]) ; if(k > 0) { dLength += (sPts[k] - sPts[k-1]).Length() ; } }
+      SmBoolean bThere = FALSE ;
+      const SmPoint3d sMid = sPts[sPts.size() / 2] ;
+      for(ULONG ii=0; ii<lCount && !bThere && sPts.size() > 2; ii++)
+        {
+          SmBoolean bFound = FALSE ;
+          double u = 0.0, d = 0.0 ;
+          bThere = rCurves[ii] != NULL && rCurves[ii]->DropPoint(rCurves[ii]->GetNaturalInterval(), sMid, NULL, 1e-3, NULL, bFound, u, d) == SM_SUCCESS && bFound && d < 1e-3 ;
+        }
+      if(bThere || !(dLength > 1e-6)) { continue ; }
+      SmVector3d sT0 = dLength * sFirst, sT1 = dLength * sLast ;
+      SmBSplineCurve * pNew = NULL ;
+      if(SmBSplineCurve::InterpolatePoints(crContext, sPoints, NULL, sPts.size() > 3 ? 3 : 1, sPts.size() > 3 ? &sT0 : NULL, sPts.size() > 3 ? &sT1 : NULL, FALSE, SM_IT_CHORDLENGTH, pNew) != SM_SUCCESS || pNew == NULL)
+        { continue ; }
+      rCurves.Add(pNew) ;
+      if(pUV1)        { pUV1->Add(NULL) ; }
+      if(pUV2)        { pUV2->Add(NULL) ; }
+      if(pTypes)      { pTypes->Add(SM_TC_CROSSING) ; }
+      if(pDeviations) { pDeviations->Add(0.0) ; }
+      (void)pTo ;
+    }
+  return SM_SUCCESS ;
+}
+} // namespace
+
 /*******************************************************************//**
 PURPOSE: Intersect two surfaces to produce intersection curves, points
    and additional classification information.
@@ -20426,6 +21070,13 @@ SmStatus SmSurface::GlobalSurfaceIntersect
                                                      //      SM_TC_REGION_BOUNDARY // Curve bounds a region, within which the surfaces
                                                      //                            // are coincident
                             pOptDeviations));        // out: associated max 3DCurve to Surface distance
+
+    // WASMLib: a curve that stops in the middle of both surfaces is followed on to where it ends
+    if(pOpt3DCurves != NULL)
+      {
+        SER(wl_CarryOn(crContext, *this, crUVDomain, crOtherSurface, crOtherUVDomain,
+                       *pOpt3DCurves, pOptSurface1UVCurves, pOptSurface2UVCurves, pOptCurveTypes, pOptDeviations)) ;
+      }
 
 #ifdef SM_DEBUG_CODE
 SmBoolean bDebugMe = FALSE ;
@@ -21104,10 +21755,10 @@ SmBoolean bDebugMe = FALSE;
     aeVConts2[0] = pBezPatch2->m_eVCurveConts[0];
     aeVConts2[1] = pBezPatch2->m_eVCurveConts[1];
 
-    if (m_crUVDomain1.GetMin().x >= sUVDomain1.GetMin().x) aeUConts[0] = SM_CT_DISCONTINUOUS;
-    if (m_crUVDomain1.GetMax().x <= sUVDomain1.GetMax().x) aeUConts[1] = SM_CT_DISCONTINUOUS;
-    if (m_crUVDomain1.GetMin().y >= sUVDomain1.GetMin().y) aeVConts[0] = SM_CT_DISCONTINUOUS;
-    if (m_crUVDomain1.GetMax().y <= sUVDomain1.GetMax().y) aeVConts[1] = SM_CT_DISCONTINUOUS;
+    if (wl_Reaches(sUVDomain1.GetMin().x, m_crUVDomain1.GetMin().x)) aeUConts[0] = SM_CT_DISCONTINUOUS;
+    if (wl_Reaches(m_crUVDomain1.GetMax().x, sUVDomain1.GetMax().x)) aeUConts[1] = SM_CT_DISCONTINUOUS;
+    if (wl_Reaches(sUVDomain1.GetMin().y, m_crUVDomain1.GetMin().y)) aeVConts[0] = SM_CT_DISCONTINUOUS;
+    if (wl_Reaches(m_crUVDomain1.GetMax().y, sUVDomain1.GetMax().y)) aeVConts[1] = SM_CT_DISCONTINUOUS;
     if (!sUVDomain1.IsContainedBy(m_crUVDomain1, SM_EFF_ZERO))
       {
         sUVDomain1.Intersect(m_crUVDomain1,sUVDomain1);
@@ -21116,10 +21767,10 @@ SmBoolean bDebugMe = FALSE;
         if (SM_ARE_SAME(sUVDomain1.GetMax().y,sUVDomain1.GetMin().y)) { return SM_SUCCESS; }
       }
 
-    if (m_crUVDomain2.GetMin().x >= sUVDomain2.GetMin().x) aeUConts2[0] = SM_CT_DISCONTINUOUS;
-    if (m_crUVDomain2.GetMax().x <= sUVDomain2.GetMax().x) aeUConts2[1] = SM_CT_DISCONTINUOUS;
-    if (m_crUVDomain2.GetMin().y >= sUVDomain2.GetMin().y) aeVConts2[0] = SM_CT_DISCONTINUOUS;
-    if (m_crUVDomain2.GetMax().y <= sUVDomain2.GetMax().y) aeVConts2[1] = SM_CT_DISCONTINUOUS;
+    if (wl_Reaches(sUVDomain2.GetMin().x, m_crUVDomain2.GetMin().x)) aeUConts2[0] = SM_CT_DISCONTINUOUS;
+    if (wl_Reaches(m_crUVDomain2.GetMax().x, sUVDomain2.GetMax().x)) aeUConts2[1] = SM_CT_DISCONTINUOUS;
+    if (wl_Reaches(sUVDomain2.GetMin().y, m_crUVDomain2.GetMin().y)) aeVConts2[0] = SM_CT_DISCONTINUOUS;
+    if (wl_Reaches(m_crUVDomain2.GetMax().y, sUVDomain2.GetMax().y)) aeVConts2[1] = SM_CT_DISCONTINUOUS;
     if (!sUVDomain2.IsContainedBy(m_crUVDomain2, SM_EFF_ZERO))
       {
         sUVDomain2.Intersect(m_crUVDomain2,sUVDomain2);

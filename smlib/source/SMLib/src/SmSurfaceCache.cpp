@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmSurfaceCache.cpp
@@ -1279,6 +1281,11 @@ SmStatus SmBezierAux2d::BuildPolarBox()
     else
     {
         const SmSurface* pLastBSS = pLastAux->mBA_pSurface;
+        // WASMLib: the nodes that hold a surface's pieces together have no surface of their own (mBA_pSurface = NULL where
+        // they're combined), and one of them can be the root: any direction, then, instead of a call through a null pointer
+        if (pLastBSS == NULL)
+          { pLastAux->m_sPolarBox.SetUnbounded(); }
+        else
         pLastBSS->CalculateBoundingBox(pLastAux->m_sUVDomain, NULL, NULL, &(pLastAux->m_sPolarBox), NULL, NULL);
         pLastPolar = &(pLastAux->m_sPolarBox);
     }
@@ -1298,6 +1305,9 @@ SmStatus SmBezierAux2d::BuildPolarBox()
         }
 
         // now build the polar box and set us up for the next iteration.
+        if (pBSS == NULL) // WASMLib: as above
+          { pAux->m_sPolarBox.SetUnbounded(); }
+        else
         pBSS->CalculateBoundingBox(pAux->m_sUVDomain, NULL, NULL, &(pAux->m_sPolarBox), NULL, pLastPolar);
         pLastPolar = &(pAux->m_sPolarBox);
     }

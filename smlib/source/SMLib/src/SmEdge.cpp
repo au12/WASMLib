@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmEdge.cpp
@@ -42,6 +44,10 @@
 #include <SmAssertArray.h>
 #include <SmTrimmingTools.h>
 #include <SmPseudoBox.h>
+#include <SmPlane.h>   // WASMLib: and the next three
+#include <SmCone.h>
+#include <SmSphere.h>
+#include <SmTorus.h>
 
 //    // For debugging only - a set of pointers that can be assigned and inspected through the watch window
 //    #ifdef SM_DEBUG_CODE                  
@@ -4968,6 +4974,79 @@ static SmStatus sm_CoverOtherCoincidentFace
 } // end sm_CoverOtherCoincidentFace
 
 /*******************************************************************//**
+PURPOSE: WASMLib: TRUE when two surfaces are certainly not one and the same: a plane, a cylinder, a cone, a ball or a
+         ring beside one of another kind, or of the same kind somewhere else or another size.
+
+NOTES:
+  Whether two faces lie on one surface was settled by holding points of the one against the other. Anything lies on
+  anything that touches it when it's narrow enough: a strip of a cylinder 0.02 mm wide (what's left between two 2.49 mm
+  rounds on a 5 mm plate) is within 0.0001 mm of the ball at its end. It was taken into the ball, over the ball's own
+  seam, and the face came out covering three times what it should: a part a hundredth too light, called sound.
+***********************************************************************/
+static SmBoolean wl_DifferentSurfaces
+  (const SmSurface * pSurf0,        // in : the two surfaces
+   const SmSurface * pSurf1,
+   const SmPoint3d   saPts[3],      // in : points on the edge between them
+   double            dTol)          // in : how far apart two surfaces may be and still be one
+{
+  // 0 can't tell, 1 plane, 2 cylinder or cone, 3 ball, 4 ring
+  const SmSurface * apSurf[2] = { pSurf0, pSurf1 } ;
+  int               aiKind[2] ;
+  for ( int ii = 0 ; ii < 2 ; ii++ )
+    {
+      aiKind[ii] = apSurf[ii]->IsKindOf( SmPlane_TYPE )  ? 1
+                 : apSurf[ii]->IsKindOf( SmCone_TYPE )   ? 2
+                 : apSurf[ii]->IsKindOf( SmSphere_TYPE ) ? 3
+                 : apSurf[ii]->IsKindOf( SmTorus_TYPE )  ? 4 : 0 ;
+      if ( aiKind[ii] == 0 ) { return FALSE ; }
+    }
+  if ( aiKind[0] != aiKind[1] ) { return TRUE ; }
+  if ( aiKind[0] == 1 )         { return FALSE ; }   // two planes: held to a much finer tolerance by the caller
+
+  SmAxis2Placement sPos[2] ;
+  double           adR[2] = { 0.0, 0.0 }, adSlope[2] = { 0.0, 0.0 }, adMinor[2] = { 0.0, 0.0 } ;
+  for ( int ii = 0 ; ii < 2 ; ii++ )
+    {
+      SmStatus eStat = SM_SUCCESS ;
+      if      ( aiKind[0] == 2 ) { double dDeg = 0.0 ;
+                                   eStat = ((const SmCone*)apSurf[ii])->GetCanonical( sPos[ii], adR[ii], dDeg ) ;
+                                   adSlope[ii] = smos_Tangent( SM_DEG2RAD( dDeg ) ) ; }
+      else if ( aiKind[0] == 3 ) { eStat = ((const SmSphere*)apSurf[ii])->GetCanonical( sPos[ii], adR[ii] ) ; }
+      else                       { eStat = ((const SmTorus*)apSurf[ii])->GetCanonical( sPos[ii], adR[ii], adMinor[ii] ) ; }
+      if ( eStat != SM_SUCCESS ) { return FALSE ; }
+    }
+  SmPoint3d  sO0 = sPos[0].GetOrigin(), sO1 = sPos[1].GetOrigin() ;
+
+  if ( aiKind[0] == 3 )
+    { return sO0.DistanceBetween( sO1 ) > dTol || smos_Fabs( adR[0] - adR[1] ) > dTol ; }
+
+  SmVector3d sZ0 = sPos[0].GetZAxis(), sZ1 = sPos[1].GetZAxis() ;
+  if ( aiKind[0] == 4 )
+    {
+      SmVector3d sAcross = sZ0 * sZ1 ;
+      return    sO0.DistanceBetween( sO1 )           > dTol
+             || smos_Fabs( adR[0] - adR[1] )         > dTol
+             || smos_Fabs( adMinor[0] - adMinor[1] ) > dTol
+             || sAcross.Length() * adR[0]            > dTol ;
+    }
+
+  // cylinders and cones: the axes and the radii side by side, abreast of each point of the edge
+  double dAlong = sZ0.Dot( sZ1 ) < 0.0 ? -1.0 : 1.0 ;
+  for ( int jj = 0 ; jj < 3 ; jj++ )
+    {
+      SmVector3d sV0 = saPts[jj] - sO0, sV1 = saPts[jj] - sO1 ;
+      double     dH0 = sV0.Dot( sZ0 ), dH1 = sV1.Dot( sZ1 ) ;
+      SmPoint3d  sA0 = sO0 + sZ0 * dH0, sA1 = sO1 + sZ1 * dH1 ;
+      if (    sA0.DistanceBetween( sA1 ) > dTol
+           || smos_Fabs( (adR[0] + adSlope[0] * dH0) - (adR[1] + adSlope[1] * dH1) ) > dTol )
+        { return TRUE ; }
+    }
+  double dReach = saPts[0].DistanceBetween( saPts[2] ) + smos_Fabs( adR[0] ) ;
+  return    smos_Fabs( adSlope[0] - dAlong * adSlope[1] ) * dReach > dTol
+         || ( sZ0 - sZ1 * dAlong ).Length()               * dReach > dTol ;
+} // end wl_DifferentSurfaces
+
+/*******************************************************************//**
 PURPOSE: Return TRUE if the edge is a topological edge.
 
 NOTES: 
@@ -5019,6 +5098,12 @@ const
   // 3rd edgeuse locals = same oriented edgeuse on different face to edgeuse[0]
   SmEdgeuse * pEU2   = sEUs[2];
   SmFace    * pFace2 = pEU2->GetFace();
+
+  // WASMLib: a face that meets itself in a ring all the way round (a pipe bent back onto its own end) has one loop on each
+  // side of the edge. There are no two faces to make one of: DeleteEdge() freed the face, which was also the one that stayed.
+  if(pFace1 == pFace2 && pEU1->GetLoopuse() != pEU2->GetLoopuse() && pEU1->GetLoopuse()->GetLoop() != pEU2->GetLoopuse()->GetLoop())
+    { return FALSE ; }
+
   paSurf[1]          = pFace2->GetSurface();
   saUVDomain[1]      = paSurf[1]->GetNaturalUVDomain() ; 
 
@@ -5182,6 +5267,12 @@ SmBoolean bDebugMe = FALSE ;
       if ( ! ( paSurf[0]->IsAnalytic() || paSurf[0]->IsPlanar( sApproxTol3d ) ) )
         { return FALSE; }
       if ( ! ( paSurf[1]->IsAnalytic() || paSurf[1]->IsPlanar( sApproxTol3d ) ) )
+        { return FALSE; }
+
+      // WASMLib: a strip of one surface narrow enough lies on whatever it touches: that doesn't make the two one
+      SmPoint3d saPts[3] ;
+      for ( ii = 0 ; ii < 3 ; ii++ ) { paSurf[0]->EvaluatePoint( saUV[0][ii], saPts[ii] ) ; }
+      if ( wl_DifferentSurfaces( paSurf[0], paSurf[1], saPts, sApproxTol3d ) )
         { return FALSE; }
 
       // If we have planes use a much tighter coincidence check tolerance

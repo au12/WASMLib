@@ -713,19 +713,21 @@ SmBoolean bDebugMe = FALSE;
 
                     SER(m_pOther->CombineCoincidentVertices(pOtherV2,pOtherV1,pDeletedOtherEdge));
                     RemoveRelationship(pV1,pOtherV1);
-                    if (pDeletedBrepEdge && pDeletedOtherEdge)
+                    // WASMLib: one of the two can go without the other (there's an edge next to nothing long between the two on one
+                    // part and none on the other): its mate stayed paired with an edge that was gone, and that was read again
+                    if (pDeletedBrepEdge || pDeletedOtherEdge)
                       {
                         // If these are not alreday a mated pair, then calling
                         // RemoveRelationship() can leave the maps with different
                         // sizes, and containing stale pointers.  [B460]
-                        if ( IsMatedPair( pDeletedBrepEdge, pDeletedOtherEdge ) )
+                        if ( pDeletedBrepEdge && pDeletedOtherEdge && IsMatedPair( pDeletedBrepEdge, pDeletedOtherEdge ) )
                           { RemoveRelationship(pDeletedBrepEdge,pDeletedOtherEdge); }
                         else
                           {
-                            SmEdge *pMate = (SmEdge*)GetOtherMate( pDeletedBrepEdge );
+                            SmEdge *pMate = pDeletedBrepEdge ? (SmEdge*)GetOtherMate( pDeletedBrepEdge ) : NULL;
                             if ( pMate != NULL )
                               { RemoveRelationship( pDeletedBrepEdge, pMate ); }
-                            pMate  = (SmEdge*)GetBrepMate( pDeletedOtherEdge );
+                            pMate  = pDeletedOtherEdge ? (SmEdge*)GetBrepMate( pDeletedOtherEdge ) : NULL;
                             if ( pMate != NULL )
                               { RemoveRelationship( pMate, pDeletedOtherEdge ); }
                           }
@@ -815,6 +817,40 @@ SmStatus SmTopologyIntersector::RemoveRelationship(SmTopology * pBrepEntity,
     return SM_SUCCESS;
 
 } // end SmTopologyIntersector::RemoveRelationship
+
+/*******************************************************************//**
+PURPOSE: WASMLib: a corner or an edge is about to be freed. What it's paired with in the
+  other Brep goes to pKept, the one that takes its place, if that has no pair of its own;
+  otherwise the pair is dropped.
+
+NOTES: Two corners on one spot are glued into one after the crossings are imprinted, and
+  the pair went on naming the one that was freed: a fillet read it, and marked it, to find
+  what to cut away.
+***********************************************************************/
+void SmTopologyIntersector::wl_PairGoesTo
+  (SmObject * pGone,       // in : about to be freed
+   SmObject * pKept,       // in : what takes its place, or NULL
+   SmBoolean  bOther)      // in : TRUE when they belong to the Other Brep
+{
+  if ( m_pBToO == NULL || m_pOToB == NULL || pGone == NULL || pGone == pKept ) { return; }
+
+  SmMapPtrToPtr<SmObject, SmObject> & rOwn   = bOther ? *m_pOToB : *m_pBToO ;
+  SmMapPtrToPtr<SmObject, SmObject> & rMates = bOther ? *m_pBToO : *m_pOToB ;
+
+  SmObject *pMate = rOwn.At( pGone ) ;
+  rOwn.Remove( pGone ) ;
+  SmObject *pKeptMate = pKept ? rOwn.At( pKept ) : NULL ;
+  SmBoolean bFree = pKept != NULL && ( pKeptMate == NULL || pKeptMate == pMate ) ;
+
+  SmTArray<SmObject*> sKeys, sValues ;
+  rMates.GetAllKeyValuePairs( sKeys, sValues ) ;
+  for ( ULONG ii = 0 ; ii < sKeys.GetSize() ; ii++ )
+    {
+      if ( sValues[ii] != pGone ) { continue ; }
+      if ( bFree && sKeys[ii] == pMate ) { rMates.Insert( pMate, pKept ) ; rOwn.Insert( pKept, pMate ) ; }
+      else                               { rMates.Remove( sKeys[ii] ) ; }
+    }
+} // end SmTopologyIntersector::wl_PairGoesTo
 
 
 /*******************************************************************//**
@@ -2160,6 +2196,10 @@ TCHAR     sDebugBuff[SM_TBLOCK_SIZE] ;
           // Split intersecting ProtoEdges at the ProtoEdge/ProtoEdge XSect points
           m_pProtoTopoMgr->SplitIntersectingProtoEdges( pPE1, pPE2 );
           rPEs = m_pProtoTopoMgr->GetProtoEdges();
+
+          // WASMLib: when pPE2 became part of pPE1 it's off the list, and the next one is in its place: look at that too
+          // (it was passed over)
+          if(jj >= rPEs.GetSize() || rPEs[jj] != pPE2) { jj-- ; continue ; }
 
 #ifdef SM_DEBUG_CODE
           if ( bDebugMe3 ) 
@@ -3603,6 +3643,21 @@ static ULONG lDebugCount = 0 ;
   SmTArray<SmVertex*> sDeletedV;
   SmTArray<SmVertex*> sSurvivingV;
   SmTArray<SmEdge*> sDeletedEdges;
+
+  // WASMLib: what went is said however this ends. Only the way out at the bottom said it: where a merge failed after two
+  // corners had been made one, the boolean went on with the one that was gone (and now and then took the kernel with it).
+  struct wl_SayWhatWent
+    {
+      SmTArray<SmEdge*>   & m_rEdges;    SmTArray<SmVertex*> & m_rVertices;
+      SmTArray<SmEdge*>   * m_paEdges;   SmTArray<SmVertex*> * m_paVertices;
+      SmBoolean           & m_rbWent;    SmBoolean           & m_rbEver;
+      ~wl_SayWhatWent()
+        {
+          if (m_paEdges   ) { m_paEdges   ->ReSet(); m_paEdges   ->Append(m_rEdges   ); }
+          if (m_paVertices) { m_paVertices->ReSet(); m_paVertices->Append(m_rVertices); }
+          if (m_rEdges.GetSize() || m_rVertices.GetSize()) { m_rbWent = TRUE; m_rbEver = TRUE; }
+        }
+    } sSayWhatWent = { sDeletedEdges, sDeletedV, paDeletedEdges, paDeletedVertices, rbTopologyWasDeleted, m_bTopologyDeleted };
   SmBoolean bDidLastEnd = FALSE;
   SmStatus eSqueezeStat = SM_SUCCESS;
 
@@ -3897,18 +3952,7 @@ static ULONG lDebugCount = 0 ;
 
     } // end iter every rCrvClass1 classification interval
 
-  // Pass back deleted topology if requested.
-  if ( paDeletedEdges != NULL )
-    {
-      paDeletedEdges->ReSet();
-      paDeletedEdges->Append( sDeletedEdges );
-    }
-  if ( paDeletedVertices != NULL )
-    {
-      paDeletedVertices->ReSet();
-      paDeletedVertices->Append( sDeletedV );
-    }
-
+  // (deleted topology is passed back by sSayWhatWent)
   return SM_SUCCESS;
 
 } // end SmTopologyIntersector::MergeCurveClasses
@@ -6285,9 +6329,12 @@ SmBoolean bDebugMe = FALSE;
                   // intersect, insert, and relate target Edge with m_pOther brep
                   sDelVerts.ReSet();
                   sDelEdges.ReSet();
-                  SER(IIREdgeBrep(pBE,m_pOther,FALSE,TRUE,&sDelEdges,&sDelVerts));
+                  // (WASMLib: what went is said even when it then fails)
+                  const SmStatus eIn = IIREdgeBrep(pBE,m_pOther,FALSE,TRUE,&sDelEdges,&sDelVerts);
                   rDeletedVertices.Append(sDelVerts);
                   rDeletedEdges   .Append(sDelEdges);
+                  if (rDeletedVertices.GetSize() || rDeletedEdges.GetSize()) { m_bTopologyDeleted = TRUE; }
+                  SER(eIn);
 
                   // remember if  new edges were added to m_pOther
                   m_pOther->GetEdges(sNewEdges);
@@ -6300,6 +6347,11 @@ SmBoolean bDebugMe = FALSE;
             } // end no mated edge check
         } // end iter every edge connected to target vertex
     } // end scope to hold all edges connected to target vertex
+
+  // WASMLib: putting an edge in can squeeze corners out, this one's own mate among them; it was read all the same. With
+  // m_bTopologyDeleted set, whoever asked looks up afresh which corners there are.
+  if (rDeletedVertices.IsIn(pBrepVertex) || rDeletedVertices.IsIn(pOtherVertex))
+    { return SM_SUCCESS; }
 
   // when no topology was added to m_pOther - see if other edges can be added to this m_pBrep
   if (!rbMadeNewTopology)
@@ -6371,9 +6423,11 @@ SmBoolean bDebugMe = FALSE;
                   // intersect, insert, and relate target edge into this  m_pBrep
                   sDelVerts.ReSet();
                   sDelEdges.ReSet();
-                  SER(IIREdgeBrep(pOE,m_pBrep,TRUE,TRUE,&sDelEdges,&sDelVerts));
+                  const SmStatus eIn = IIREdgeBrep(pOE,m_pBrep,TRUE,TRUE,&sDelEdges,&sDelVerts);
                   rDeletedVertices.Append(sDelVerts);
                   rDeletedEdges   .Append(sDelEdges);
+                  if (rDeletedVertices.GetSize() || rDeletedEdges.GetSize()) { m_bTopologyDeleted = TRUE; }
+                  SER(eIn);
                   m_pBrep->GetEdges(sNewEdges);
 
                   // remember if new topology was added to m_pBrep

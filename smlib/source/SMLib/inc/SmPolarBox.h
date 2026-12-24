@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /*******************************************************************//**
 * FILE NAME --- SmPolarBox.h
@@ -213,6 +215,9 @@ public:
 
     // clear PolarBox by taking it back to its uninitialized state. 
     void            ReSet() { m_ePolarBoxState = SM_PS_UNINITIALIZED ; }
+
+    // WASMLib: any direction at all (nothing is known of the vector space)
+    void            SetUnbounded() { m_ePolarBoxState = SM_PS_UNBOUNDED ; }
 
     // simple data access
     SmExtent2d         GetDomain        ()                            const { return m_sPolarDomain ; }

@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmFilletStandardSolver.cpp
@@ -3325,6 +3327,10 @@ SmBoolean bDebugMe=FALSE;
             }
         }
 
+      // WASMLib: a rail with no length to it has no span to halve
+      if( lMaxSpan == 0 )
+        { return( SM_ERR ); }
+
       double dMid = (sKnots[lMaxSpan] + sKnots[lMaxSpan-1])/2.0;
       rRail1Curve.InsertOneKnot(dMid,1);
       rRail2Curve.InsertOneKnot(dMid,1);
@@ -4098,7 +4104,11 @@ SmBoolean bDebugMe=FALSE;
             }
         }
 
-        double dMid = (sKnots[lMaxSpan] + sKnots[lMaxSpan-1])/2.0;
+        // WASMLib: a rail with no length to it has no span to halve
+      if( lMaxSpan == 0 )
+        { return( SM_ERR ); }
+
+      double dMid = (sKnots[lMaxSpan] + sKnots[lMaxSpan-1])/2.0;
         rRail1Curve.InsertOneKnot(dMid,1);
         rRail2Curve.InsertOneKnot(dMid,1);
         rRail1Curve.GetKnots(sKnots);

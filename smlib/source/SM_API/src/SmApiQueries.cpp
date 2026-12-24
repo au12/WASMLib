@@ -938,6 +938,30 @@ static SmStatus wl_BrepComputeVolume
 }
 
 /*******************************************************************//**
+WASMLib: PURPOSE --- a point in the middle of a Brep, to sum its faces about.
+
+NOTES: A face's share of the volume is what lies between it and that point, so
+  whatever one face is off its neighbour (a hundredth of a millimetre, on a part
+  brought in from a file) counts as often as the point is far. The quick box
+  SmBrep::CalculateBoundingBox gives takes in the whole of a cone's or a plane's
+  own surface, and its middle was found 120 mm below a part 7 mm tall: weighed
+  from there it came 2% light. The corners' box is never far out.
+***********************************************************************/
+static SmStatus wl_MiddleOf( const SmBrep * pBrep, SmPoint3d & rMid )
+{
+    SmTArray<SmVertex*> sVertices;
+    pBrep->GetVertices( sVertices );
+    SmExtent3d sBox;
+    sBox.Init();
+    for( ULONG ii = 0; ii < sVertices.GetSize(); ii++ )
+        { sBox.AddPoint3d( sVertices[ii]->GetPoint() ); }
+    if( sVertices.GetSize() == 0 )
+        { SER( pBrep->CalculateBoundingBox( sBox ) ); }
+    rMid = sBox.GetMid();
+    return SM_SUCCESS;
+}
+
+/*******************************************************************//**
 PURPOSE --- Compute the enclosed volume of a Brep using analytic
     integration over trimmed NURBS boundaries.
 
@@ -960,11 +984,11 @@ SmApiStatus SmApiBrepComputeVolume
     if( !SM_IS_VALID_DOUBLE( dRelativeAccuracy ) )
         { return SM_ERR_INVALID_INPUT; }
 
-    SmExtent3d sBBox;
-    SER( pBrep->CalculateBoundingBox(sBBox) );
+    SmPoint3d sMid;
+    SER( wl_MiddleOf( pBrep, sMid ) );
 
     SmMassPropertyBehavior sBehavior;
-    SER( wl_BrepComputeVolume( pBrep, dRelativeAccuracy, sBehavior, sBBox.GetMid(), rdVolume ) );
+    SER( wl_BrepComputeVolume( pBrep, dRelativeAccuracy, sBehavior, sMid, rdVolume ) );
 
     return SM_SUCCESS;
 
@@ -1080,9 +1104,8 @@ SmApiStatus SmApiBrepComputeMassProperties
 
     SmMassPropertyBehavior sBehavior( dDensity );
 
-    SmExtent3d sBBox;
-    SER( pBrep->CalculateBoundingBox(sBBox) );
-    const SmPoint3d sMid = sBBox.GetMid();
+    SmPoint3d sMid;
+    SER( wl_MiddleOf( pBrep, sMid ) );
 
     double dArea = 0.0, dVolume = 0.0, dMass = 0.0;
     SmTArray<SmVector3d> sMoments;

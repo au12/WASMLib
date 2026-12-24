@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmPlane.cpp
@@ -1223,6 +1225,26 @@ SmBoolean bDebugMe = FALSE ;
       SmPoint3d s3DOnSrf;
       SmPoint2d sUVPnt;
 
+      // WASMLib: an arc's control points stand out of the arc, and out of a flat face no bigger than it; the arc itself doesn't. Its
+      // outline is exact all the same, where it was fitted to 0.000005 mm (a rod put together from three wedges weighed a
+      // millionth too little). Only a curve that does leave the domain needs that: looked at in eight places to each span.
+      SmBoolean bCurveInside = sKnots.GetSize() > 1 ;
+      {
+        const double dU = dApproxTol / m_vUVScale.x, dV = dApproxTol / m_vUVScale.y ;
+        const SmPoint2d sLo = crUVDomain.GetMin(), sHi = crUVDomain.GetMax() ;
+        for (ULONG i=0; i+1<sKnots.GetSize() && bCurveInside; i++)
+          {
+            for (ULONG j=0; j<=8 && bCurveInside; j++)
+              {
+                SmPoint3d sOn ;
+                if (   pCrvCopy3d->EvaluatePoint(sKnots[i] + (sKnots[i+1]-sKnots[i])*j/8.0, sOn) != SM_SUCCESS
+                    || ProjectPointToUVDomain(sOn, sUVPnt) != SM_SUCCESS
+                    || sUVPnt.x < sLo.x - dU || sUVPnt.x > sHi.x + dU || sUVPnt.y < sLo.y - dV || sUVPnt.y > sHi.y + dV)
+                  { bCurveInside = FALSE ; }
+              }
+          }
+      }
+
       // for every control point
       for (ULONG i=0; i<sCtrlPts.GetSize(); i++) 
         {
@@ -1232,7 +1254,8 @@ SmBoolean bDebugMe = FALSE ;
           SER(ProjectPointToUVDomain(*p3DPnt,sUVPnt));
 
           // clamp control points - (when clamped - this changes the shape of the drop curve)
-          sUVPnt = crUVDomain.ClampPoint2d(sUVPnt);
+          if ( ! bCurveInside )
+            { sUVPnt = crUVDomain.ClampPoint2d(sUVPnt); }
 
           // save largest control point drop
           SER(EvaluatePointFast(sUVPnt,s3DOnSrf));
@@ -2029,6 +2052,9 @@ SmStatus SmPlane::GlobalSurfaceIntersect
           break;
 
       // SurfOfRevolution/plane special case intersection
+      // WASMLib: a ring is one too (it was only taken for one when it came first): a flat side square to its axis, or
+      // through it, cuts it in circles, and those come out as circles instead of traced
+      case SmTorus_TYPE:
       case SmSurfOfRevolution_TYPE:
           {
               // Note that we swap ordering and swap UV curves.

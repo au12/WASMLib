@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 
 /**********************************************************************//**
@@ -27,6 +29,7 @@
 #include <SmGraphicsOutput.h>
 #include <SmPlane.h>  // for Draw() methods
 #include <SmAssertArray.h>
+#include <WlOrdered.h>
 
 #include <atomic>
 #include <algorithm>
@@ -6526,6 +6529,15 @@ static SmStatus sm_GetFan
 
 } // end sm_GetFan
 
+// WASMLib: does this side of the face (the one its surface's normal points to) lie in the material? Upstream asked only
+// whether it was the infinite region, so a sealed void inside a part, which isn't, had its triangles turned to face the
+// material wherever its surfaces pointed into the void: an exported part with a closed hollow was wrong there.
+static SmBoolean wl_FacesMaterial(const SmFaceuse * pFU, const SmFace * pFace)
+{
+  const SmRegion * pRegion = pFU->GetShell()->GetRegion() ;
+  return ( pRegion != pFace->GetBrep()->GetInfiniteRegion() && !(pRegion != NULL && pRegion->IsVoid()) ) ? TRUE : FALSE ;
+}
+
 /*******************************************************************//**
 PURPOSE: Tessellate Output - copy one PFace->Surface's
   (SmTessSrfCache)pSC->mTS_pPolyBrep->pPolyTopology objs to m_p3DPolyBrep.
@@ -6570,7 +6582,7 @@ SmStatus SmTess::OutputToPolyBrep
   SmPolyBrep     * pFPB_PolyBrep = (pSC != NULL) ? pSC->mTS_pPolyBrep : NULL ;
   SmFaceuse      * pFU           = pFace->GetUpwardFaceuse();
   double           dTolerance    = pFace->GetBrep()->GetTolerance();
-  SmBoolean        bReverse      = (pFU->GetShell()->GetRegion() != pFace->GetBrep()->GetInfiniteRegion() ) ? TRUE : FALSE;
+  SmBoolean        bReverse      = wl_FacesMaterial(pFU, pFace);
 
   // increment and lock an unlocked mark
   SmNewMarkAndLock sMarkLock( pFace->GetContext(), SM_MT_ALLMARKS) ; // increment and lock any unlocked mark
@@ -7288,7 +7300,7 @@ SmStatus SmTess::OutputFacePolygons
   // locals
   SmSurface      * pSurf           = pFace->GetSurface();
   SmFaceuse      * pFU             = pFace->GetUpwardFaceuse();
-  SmBoolean        bReverse        = (pFU->GetShell()->GetRegion() != pFace->GetBrep()->GetInfiniteRegion() ) ? TRUE : FALSE;
+  SmBoolean        bReverse        = wl_FacesMaterial(pFU, pFace);
   ULONG            lIndexCnt       = 0 ;
   //SmExtent3d       sFaceBBox ;
   //pFace->CalculateBoundingBox(sFaceBBox) ;
@@ -13033,6 +13045,18 @@ SmStatus SmTessSrfCache::TestAgainstTolerances
   SmBoolean       & rbNeedsSubdivision,      // out: TRUE = patch fails some tessellation test
   SmSurfParamType & reSubdivisionDirection)  // out: suggested direction to split bad elements SM_SP_U or SM_SP_V            
 {
+  // WASMLib: a part of the surface the face isn't on is left as it is (see FindTrimBox)
+  if (m_bTrimBox)
+    {
+      SmBezierAux2d *pOut = (SmBezierAux2d*)pNode->m_pData;
+      if (pOut->m_sUVDomain.AreDisjoint(m_sTrimBox))
+        {
+          rbNeedsSubdivision     = FALSE;
+          reSubdivisionDirection = SM_SP_U;
+          return pOut->mBA_pSurface ? pOut->mBA_pSurface->CalculateBoundingBox(pOut->m_sUVDomain, &pNode->m_sBBox, NULL, NULL) : SM_SUCCESS;
+        }
+    }
+
   // Make all the standard surface Tolerance tests
   // m_dChordHeightTolerance;     // max allowed Element ControlPoint to BasePlane3d dist3d,      0.0 = ignore
   // m_dAngTolRad;                // max allowed Element ControlPolygon turning ang3d (radians),  0.0 = ignore
@@ -13045,6 +13069,18 @@ SmStatus SmTessSrfCache::TestAgainstTolerances
   SER(SmSurfaceCache::TestAgainstTolerances(pNode,
                                             rbNeedsSubdivision,
                                             reSubdivisionDirection));
+
+  // WASMLib: a piece far bigger than the face's box is halved until it isn't, not divided to the tolerance all at once:
+  // 22 degrees of a ball of 460 mm radius is 180 mm across, and the face on it can be 14
+  if (m_bTrimBox && rbNeedsSubdivision && m_bSwitchToFastSubdivision)
+    {
+      const SmVector2d sNode = ((SmBezierAux2d*)pNode->m_pData)->m_sUVDomain.GetSize(), sBox = m_sTrimBox.GetSize();
+      if (sNode.x > 2.0 * sBox.x || sNode.y > 2.0 * sBox.y)
+        {
+          m_bSwitchToFastSubdivision = FALSE;
+          reSubdivisionDirection     = sNode.x * sBox.y > sNode.y * sBox.x ? SM_SP_U : SM_SP_V;
+        }
+    }
 
   // no more work - element not yet good enough to bother with viewBased Tessellation
   //                or not doing view specific tessellation
@@ -13503,6 +13539,64 @@ SmStatus SmTessSrfCache::TestAgainstTolerances
 //      } // end SmSurfaceTessDriver::TestAgainstTolerances
 
 /*******************************************************************//**
+PURPOSE: WASMLib: a box round the face's trim curves, for m_sTrimBox.
+
+NOTES: A face can be a small part of its surface: a strip 14 mm long of a
+  ball of 460 mm radius, as a gently domed side comes in from a file. The
+  whole ball was divided to the tolerance for it, 0.7 s and as much memory as
+  a phone has when it was fine. What the box doesn't touch is now left as it
+  is; what it touches is divided as before.
+  Asked only where the surface is several times as big as the face's edges:
+  a trim curve not there yet is made here, before its edge is split rather
+  than after, which is as good but not the same to the last bit.
+  Not known (and the whole surface divided) where a loop or a trim curve is
+  missing.
+***********************************************************************/
+void SmTessSrfCache::FindTrimBox()
+{
+  m_bTrimBox = FALSE;
+  SM_PTR_ARRAY(sLoops, SmLoop, 16);
+  SM_PTR_ARRAY(sEUs, SmEdgeuse, 64);
+  SM_PTR_ARRAY(sEdges, SmEdge, 64);
+  m_pFace->GetEdges(sEdges);
+  SmExtent3d sEdgesBox;
+  for (ULONG i = 0; i < sEdges.GetSize(); i++)
+    {
+      SmExtent3d sBox;
+      if (sEdges[i]->GetCurve()->CalculateBoundingBox(sEdges[i]->GetInterval(), &sBox) != SM_SUCCESS) { return; }
+      if (i == 0) { sEdgesBox = sBox; } else { sEdgesBox.Union(sBox, sEdgesBox); }
+    }
+  if (sEdges.GetSize() == 0 || m_pTree->m_pTopNode->m_sBBox.GetSize().Length() < 4.0 * sEdgesBox.GetSize().Length()) { return; }
+
+  m_pFace->GetLoops(sLoops);
+  SmBoolean bAny = FALSE;
+  for (ULONG i = 0; i < sLoops.GetSize(); i++)
+    {
+      sLoops[i]->GetEdgeuses(sEUs);
+      if (sEUs.GetSize() == 0) { return; }
+      for (ULONG j = 0; j < sEUs.GetSize(); j++)
+        {
+          SmBSplineCurve *pUV = NULL;
+          SmExtent3d sBox;
+          if (sEUs[j]->GetOrCreateUVTrimCurve(pUV) != SM_SUCCESS || !pUV || pUV->CalculateBoundingBox(pUV->GetNaturalInterval(), &sBox) != SM_SUCCESS) { return; }
+          const SmPoint2d sLo(sBox.GetMin().x, sBox.GetMin().y), sHi(sBox.GetMax().x, sBox.GetMax().y);
+          if (!bAny) { m_sTrimBox = SmExtent2d(sLo); bAny = TRUE; }
+          m_sTrimBox.AddPoint2d(sLo);
+          m_sTrimBox.AddPoint2d(sHi);
+        }
+    }
+  if (!bAny) { return; }
+  // (a little room, for points put beside a trim)
+  const SmExtent2d sAll = m_cpSurface->GetNaturalUVDomain();
+  const SmVector2d sRoom = m_sTrimBox.GetSize() * 0.01 + sAll.GetSize() * 1.0e-6;
+  const SmPoint2d sMin = m_sTrimBox.GetMin(), sMax = m_sTrimBox.GetMax();
+  m_sTrimBox.AddPoint2d(SmPoint2d(sMin.x - sRoom.x, sMin.y - sRoom.y));
+  m_sTrimBox.AddPoint2d(SmPoint2d(sMax.x + sRoom.x, sMax.y + sRoom.y));
+  m_bTrimBox = TRUE;
+
+} // end SmTessSrfCache::FindTrimBox
+
+/*******************************************************************//**
 PURPOSE: Build the tree using subdivision.
 
 NOTES: 
@@ -13581,6 +13675,9 @@ SmStatus SmTessSrfCache::BuildTreeWithSubdivision
 
   pBSSCopy->CalculateBoundingBox(pAux->m_sUVDomain, &pTopNode->m_sBBox, NULL, NULL);
   SM_ASSERT_MSG(!pTopNode->m_sBBox.HasNegativeVolume() , _T("TopNode has a negative volume")) ;
+
+  // WASMLib: only the part of the surface the face is on
+  FindTrimBox();
 
   // Subdivide 1st whole surface node into pieces that all meet tessellation requirements.
   // note: SmTessSrfCache::BuildTreeWithSubdivision() differs from SmSurfaceCache::BuildTreeBase()
@@ -14243,7 +14340,7 @@ SmStatus SmTessSrfCache::RefineMeshBoundaries
                 SmTArray<SmTreeNode*> sNodeNeighborArray;
                 pNode->GetNeighbors(sNodeNeighborArray);
 
-                std::unordered_set<SmTreeNode*> sNodeNeighborSet;
+                WlOrderedSet<SmTreeNode*> sNodeNeighborSet; // WASMLib: in the order they were found, not by address (WlOrdered.h)
 
                 for (ULONG ii = 0; ii < sNodeNeighborArray.GetSize(); ii++)
                 {
@@ -14330,11 +14427,11 @@ SmStatus SmTessSrfCache::RefineMeshBoundaries
                     // we are going to do this in "generations" neighbors of the subdivided boundary node, then
                     // neighbors of neighbors, etc. Temp array holds the nodes for the next generation.
                     ///SmTArray<SmTreeNode*> sTempNeighborNodeArray;
-                    std::unordered_set<SmTreeNode*> sTempNeighborNodeSet;
+                    WlOrderedSet<SmTreeNode*> sTempNeighborNodeSet;
 
                     // For each node in the current array of neighbors
                     //for (ULONG ii = 0; ii < sNodeNeighborArray.GetSize(); ii++)
-                    for (std::unordered_set<SmTreeNode*>::iterator iter = sNodeNeighborSet.begin();
+                    for (WlOrderedSet<SmTreeNode*>::iterator iter = sNodeNeighborSet.begin();
                         iter != sNodeNeighborSet.end(); iter++)
                     {
                         // get neighbor node

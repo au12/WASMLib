@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /*******************************************************************//**
 * FILE NAME --- SmFilletExecutive.h
@@ -406,6 +408,14 @@ public:
   SmStatus TestAndConvertBigRadFillet( SmFilletGeom * pFG, SmBoolean    & rbConvertedToCorner );
 
   SmStatus UpdateTopologyChanges( SmAttribute  *pFaceAttr, SmFace *pOrigFace );
+
+  // WASMLib: putting one fillet's curves into the part can squeeze out edges that others are about, and frees them.
+  // wl_FilletedEdges: the edges being filleted (ask before anything is put in: it reads them). wl_EdgesGone: these edges
+  // have been freed: whatever fillet or corner names one forgets it, and it's an error if one was being filleted.
+  void     wl_FilletedEdges( SmTArray<SmEdge*> & rEdges ) const;
+  SmStatus wl_EdgesGone    ( const SmTArray<SmEdge*> & crGone, const SmTArray<SmEdge*> & crFilleted );
+  // WASMLib: one of the fillets' own edges is about to be deleted: no fillet keeps its sides on a list
+  void     wl_EdgeGoing    ( SmFilletEdge * pEdge );
 
   // simple data access
   const SmContext           * GetContext()            { return &m_crContext; };

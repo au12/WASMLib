@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmFilletIntersector.cpp
@@ -1029,6 +1031,12 @@ static SmStatus sm_FlushCrv
   // check input
   if (rKnots.GetSize() == 0) 
     { return SM_SUCCESS; }
+
+  // WASMLib: two points traced at the same place make a span with no length, a knot too many times over: clamping such a curve
+  //          reads past its control points. It isn't one.
+  for (ULONG lKnot=1; lKnot<rKnots.GetSize(); lKnot++)
+    { if ( !(rKnots[lKnot] > rKnots[lKnot-1]) ) { SER(SM_ERR); } }
+  if ( rCntrlPoly.GetSize() < 3*(rKnots.GetSize()-1) + 1 ) { SER(SM_ERR); }
 
   // locals for BSplineCurve
   SmBSplineCurve * pNewBSP = NULL ;

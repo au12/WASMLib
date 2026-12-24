@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /*******************************************************************//**
 * FILE NAME --- SmTess.h
@@ -145,6 +147,11 @@ protected:
 
   // gwc: not used
   // SmBSplineSurface    * m_pCompositeBezier;
+
+  // WASMLib: the part of the surface the face is on (a box round its trim curves): only what touches it is divided up
+  SmBoolean             m_bTrimBox = FALSE;
+  SmExtent2d            m_sTrimBox;
+  void FindTrimBox();
 
 public:
   // constructor

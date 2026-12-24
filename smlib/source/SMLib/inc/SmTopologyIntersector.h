@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /*******************************************************************//**
 * FILE NAME --- SmTopologyIntersector.h
@@ -399,6 +401,12 @@ public:
       SmTArray< SmEdge* >   *paDeletedEdges    = NULL,   ///< [out]: ptrs to deleted edges                                    <br>
       SmTArray< SmVertex* > *paDeletedVertices = NULL    ///< [out]: ptrs to deleted vertices                                 <br>
     );
+
+    // WASMLib: a corner or an edge is about to be freed; what it's paired with goes to the one that takes its place
+    void wl_PairGoesTo
+      (SmObject * pGone,                   // in : about to be freed
+       SmObject * pKept,                   // in : what takes its place, or NULL
+       SmBoolean  bOther);                 // in : TRUE when they belong to the Other Brep
 
     SmStatus RemoveRelationship
     (

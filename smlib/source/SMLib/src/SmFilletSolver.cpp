@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmFilletSolver.cpp
@@ -879,7 +881,10 @@ SmStatus SmFilletSolver::CalcTorusFilletGeom
   double           dRadius, dStartAng, dEndAng;
   SmAxis2Placement sRefFrame;
 
-  if (   m_pFSG->GetFilletSurfaceGeneratorType() != SM_FSG_CIRCULAR
+  // WASMLib: a straight cross-section too (a chamfer): turned about the edge's axis it's a cone, exactly. Traced, as it was, it
+  //          came out as a B-spline up to 2.4e-5 mm off one, which nothing took for a cone afterwards.
+  const SmBoolean bStraight = ( m_pFSG->GetFilletSurfaceGeneratorType() == SM_FSG_LINEAR );
+  if (   ( !bStraight && m_pFSG->GetFilletSurfaceGeneratorType() != SM_FSG_CIRCULAR )
       || !pCurve->IsArc(11,dAnalyticTol,sRefFrame,dRadius,dStartAng,dEndAng))
     {
       return SM_ERR;
@@ -925,6 +930,13 @@ SmStatus SmFilletSolver::CalcTorusFilletGeom
 
   // allocate the arc from the points [centerPoint, sP0, sP1]
   SmBSplineCurve * pArc = NULL ;
+  if (bStraight) // WASMLib
+    {
+      SmLine * pLine = NULL;
+      SER(SmLine::CreateLineSegment(m_crContext, 3, sP0, sP1, pLine));
+      pArc = pLine;
+    }
+  else
   SER(SmBSplineCurve::CreateArcFromPoints(m_crContext, 3,
                                           sArcCenter, sP0, sP1,
                                           SM_CO_QUADRATIC, pArc));
@@ -1008,8 +1020,10 @@ SmStatus SmFilletSolver::CalcTorusFilletGeom
   if ( dSpanAng < SM_ANG_TOL_RAD )
     { dSpanAng += 2*SM_PI; }
 
-  dEndAng = SM_RAD2DEG( dSpanAng );
-  double dAngleSpan = dEndAng - dStartAng;
+  // WASMLib: that's how far it goes round, from one end to the other. Where the arc's own frame doesn't start at the edge's start,
+  // its start angle was taken off it once more: the round along a rim of a boss less than half out of a plate was made round the wrong
+  // part of the circle, and refused.
+  double dAngleSpan = SM_RAD2DEG( dSpanAng );
 
   // Determine if we need to extend the span even when 'm_bExtendBefore' is FALSE
   // In some cases, fillet(torus) will go beyond the start or end of the edge
@@ -6009,6 +6023,10 @@ static SmStatus sm_SplitRail
   SmEdgeuse      * pEU         = pRailToSplit->GetPrimaryEdgeuse();
   SmVertexuse    * pVU         = pEU->GetVertexuse();
 
+  // WASMLib: a rail that never got its curve can't be split (its curve was copied all the same, from address 0: rounding a rib's slanted edges 0.5 mm after
+  // the corners round its foot). Said before anything is changed.
+  if (pRailToSplit->GetCurve() == NULL) { return SM_ERR; }
+
   if (pVU->GetVertex() != pEndVert) 
     { 
       pEU = pEU->GetMate();
@@ -6533,6 +6551,9 @@ SmStatus SmFilletSolver::CreateCliffRollOverSideFG
    double          dExtensionDist,   // in : Amount pSideFace->SurfaceCopy is extended, if extended
    SmFilletGeom *& rpSideFG)         // out: The new FilletGeom when bTrimSideFaces == FALSE
 {
+  // WASMLib: (a rail that runs off an edge with nothing the other side of it)
+  NER(pRailOnCliff); NER(pSideEdge); NER(pSideFace);
+
   // locals
   SmFilletVertex * pRailStartV    = (SmFilletVertex*)pRailOnCliff->GetVertex();
   SmFilletVertex * pRailEndV      = (SmFilletVertex*)pRailOnCliff->GetOtherVertex(pRailStartV);

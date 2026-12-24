@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmFilletExec.cpp
@@ -1901,7 +1903,16 @@ SmBoolean bDebugMe = FALSE;
               sm_GraphicsLoop();
           }
 #endif // SM_DEBUG_CODE
-          continue;
+          // WASMLib: no round without its corner. Going on left this vertex's list of edges in the map in the
+          // corner's place, and the first to ask for the corner called a list's functions as if it were one. (The
+          // lists no corner has taken are freed here: nothing else knows of them.)
+          for ( ULONG kk=ii; kk<lNumFVs; kk++ )
+            {
+              SmObject * pList = m_vVertexCornerMap.At( m_vFilletedVertices[kk] );
+              m_vVertexCornerMap.Insert( m_vFilletedVertices[kk], NULL );
+              if ( pList ) { delete pList; }
+            }
+          SER_MSG( SM_ERR, _T("a corner of a kind there's no way to round") );
         } // end no corner check
 
       // add FilletCorner Object to m_vFilletCorners
@@ -2629,6 +2640,8 @@ SmStatus SmFilletExecutive::CreateFilletBrep
     {
       ULONG lNumStitched, lNumLamina;
       double dMaxVGap, dMaxEGap;
+      SmTArray<SmSurface*> sSurfsBefore, sSurfsAfter;   // WASMLib
+      m_pFilletBrep->GetSurfaces( sSurfsBefore );
       if(SM_SUCCESS != m_pFilletBrep->StitchFaces
                          (m_pFilletBrep->GetTolerance(), // in : max 3d distance between coincident vertex and edge pairs
                           lNumStitched,                      // out: number of edges stitched
@@ -2647,6 +2660,26 @@ SmStatus SmFilletExecutive::CreateFilletBrep
           GetFilletErrorInfo()->NoteError( SM_FILERR_BAD_MERGE,
                                            _T("Fillet Stitching Failure: Error Stitching Fillets Together") );
           FILEXEC_ERR(_T("Error Stitching Fillets Together"));
+        }
+
+      // WASMLib: stitching throws away a face that has closed up to nothing, and its surface with it (a round of nearly
+      // half the thickness of what it goes on). The fillet still named that surface, and read it once it was freed.
+      m_pFilletBrep->GetSurfaces( sSurfsAfter );
+      if ( sSurfsAfter.GetSize() < sSurfsBefore.GetSize() )
+        {
+          for ( ii=0; ii<m_vFilletSolvers.GetSize(); ii++ )
+            {
+              SmTArray<SmFilletGeom*> sGeoms;
+              m_vFilletSolvers[ii]->GetFilletGeoms( sGeoms );
+              for ( ULONG jj=0; jj<sGeoms.GetSize(); jj++ )
+                {
+                  SmSurface * pSurf = (SmSurface*)sGeoms[jj]->GetFilletSurface();
+                  ULONG       lAt;
+                  if (    pSurf != NULL && sSurfsBefore.FindElement( pSurf, lAt )
+                       && ! sSurfsAfter.FindElement( pSurf, lAt ) )
+                    { FILEXEC_ERR(_T("A fillet's face closed up to nothing")); }
+                }
+            }
         }
 
 #ifdef SM_DEBUG_CODE
@@ -3258,7 +3291,22 @@ SmBoolean bDebugMe = FALSE ;
 
       SmApproxTol3d sApproxTol3d = SmTol::GetApproxTol3d(m_pTargetBrep) ; 
       m_vTI.SetThisApproxTol3d(sApproxTol3d);
+
+      // WASMLib: crossing the two squeezes out edges too short to keep, the fillet's own among them, and frees them:
+      // whatever names one is told, or TrimOriginalSurfaces() reads it (m_pAttributeE knows which are still there)
+      SmTArray<SmAObject*> sHad, sHave ;
+      SmTArray<SmEdge*>   sGone, sNone ;
+      m_pAttributeE->GetUsers( sHad ) ;
+
       SER(m_vTI.IntersectInsertRelate());
+
+      m_pAttributeE->GetUsers( sHave ) ;
+      for ( ii = 0 ; ii < sHad.GetSize() ; ii++ )
+        {
+          ULONG lAt ;
+          if ( !sHave.FindElement( sHad[ii], lAt ) ) { sGone.Add( (SmEdge *)sHad[ii] ) ; }
+        }
+      SER( wl_EdgesGone( sGone, sNone ) ) ;
 
 #ifdef SM_DEBUG_CODE
       if(bDebugMe || iDebugLevel > 0)
@@ -4389,6 +4437,22 @@ SmBoolean bDebugMe = FALSE;
         }
     }
 
+    // WASMLib: what's asked for further down, asked before anything is taken apart. Given up half-way, the new corner and the
+    // two it takes the place of had the same three vertices, and each deleted them.
+    {
+        ULONG lAt;
+        if (   pStartCorner == pEndCorner
+            || pStartCorner->m_vEdges.GetSize() != 1 || pStartCorner->m_vEdges[0] == NULL
+            || pEndCorner->m_vEdges.GetSize() != 1   || pEndCorner->m_vEdges[0] == NULL
+            || pStartCorner->GetFilletedVertex() == NULL || pEndCorner->GetFilletedVertex() == NULL
+            || m_vFilletCorners.FindElement(pStartCorner,lAt) == FALSE
+            || m_vFilletCorners.FindElement(pEndCorner,lAt) == FALSE
+            || m_vFilletSolvers.FindElement(pFS,lAt) == FALSE)
+        {
+            SER(SM_ERR);
+        }
+    }
+
     SM_ASSERT((pFG->GetRail(lRailToSqeeze)) != NULL) ; delete (pFG->GetRail(lRailToSqeeze)) ;
     pFG->SetRail(lRailToSqeeze,NULL);
 
@@ -4573,6 +4637,99 @@ SmStatus SmFilletExecutive::UpdateTopologyChanges(
   return SM_SUCCESS;
 
 } // end SmFilletExecutive::UpdateTopologyChanges
+
+/*******************************************************************//**
+PURPOSE: WASMLib: the edges being filleted, as they are before anything is put into the part.
+
+NOTES: Merging a rail into the part it runs along squeezes out anything shorter than the gap
+  that counts as touching, and that can be the very edge being filleted (a side of a facet, a
+  few hundredths of a millimetre long).
+***********************************************************************/
+void SmFilletExecutive::wl_FilletedEdges( SmTArray<SmEdge*> & rEdges ) const
+{
+  for ( ULONG ii = 0 ; ii < m_vFilletSolvers.GetSize() ; ii++ )
+    {
+      SmEdgeuse * pEU = m_vFilletSolvers[ii]->GetEdgeuse(0) ;
+      if ( pEU ) { rEdges.AddUnique( pEU->GetEdge() ) ; }
+    }
+} // end SmFilletExecutive::wl_FilletedEdges
+
+/*******************************************************************//**
+PURPOSE: WASMLib: edges that have just been freed, squeezed out while a fillet's or a corner's
+  curves were put into the part: every fillet and corner that names one forgets it.
+
+NOTES: Only the one whose curve was being put in forgot them, and the others read them later:
+  a crash now and then, or a part built on whatever had taken their place. There's no fillet
+  to be had on an edge that isn't there: that's an error.
+***********************************************************************/
+SmStatus SmFilletExecutive::wl_EdgesGone
+ (const SmTArray<SmEdge*> & crGone,      // in : freed; only compared, never read
+  const SmTArray<SmEdge*> & crFilleted)  // in : what wl_FilletedEdges gave before
+{
+  ULONG ii, jj, kk ;
+  if ( crGone.GetSize() == 0 ) { return SM_SUCCESS ; }
+
+  for ( ii = 0 ; ii < m_vFilletSolvers.GetSize() ; ii++ )
+    {
+      SmTArray<SmFilletGeom*> sGeoms ;
+      m_vFilletSolvers[ii]->GetFilletGeoms( sGeoms ) ;
+      for ( jj = 0 ; jj < sGeoms.GetSize() ; jj++ )
+        {
+          SmFilletGeom * pGeom = sGeoms[jj] ;
+          SmTArray<SmFilletEdge*> sAll ;
+          sAll.Add( pGeom->m_vRails[0] ) ;
+          sAll.Add( pGeom->m_vRails[1] ) ;
+          sAll.Append( pGeom->m_vOtherRails1 ) ;
+          sAll.Append( pGeom->m_vOtherRails2 ) ;
+          for ( kk = 0 ; kk < pGeom->m_vSideEUs.GetSize() ; kk++ )
+            { if ( pGeom->m_vSideEUs[kk] ) { sAll.Add( (SmFilletEdge*)pGeom->m_vSideEUs[kk]->GetEdge() ) ; } }
+          for ( kk = 0 ; kk < sAll.GetSize() ; kk++ )
+            { if ( sAll[kk] ) { sAll[kk]->ClearFilletBrepEdges( crGone ) ; } }
+        }
+    }
+  for ( ii = 0 ; ii < m_vFilletCorners.GetSize() ; ii++ )
+    {
+      SmFilletCorner * pCorner = m_vFilletCorners[ii] ;
+      for ( jj = 0 ; jj < pCorner->m_vEdges.GetSize() ; jj++ )
+        { if ( pCorner->m_vEdges[jj] ) { pCorner->m_vEdges[jj]->ClearFilletBrepEdges( crGone ) ; } }
+    }
+
+  for ( ii = 0 ; ii < crGone.GetSize() ; ii++ )
+    {
+      ULONG lAt ;
+      if ( crFilleted.FindElement( crGone[ii], lAt ) )
+        { SER_MSG( SM_ERR, _T("an edge being filleted is too short to keep") ) ; }
+    }
+  return SM_SUCCESS ;
+} // end SmFilletExecutive::wl_EdgesGone
+
+/*******************************************************************//**
+PURPOSE: WASMLib: an edge of the fillets themselves, about to be deleted: the fillets that list one of its sides forget it.
+
+NOTES: An end edge that can't be worked out is deleted and left to the merge, and one whose two corners came together is
+  squeezed out. The fillet it was an end of went on listing it, and read it when it was cut in two where it rolls over.
+***********************************************************************/
+void SmFilletExecutive::wl_EdgeGoing( SmFilletEdge * pEdge )
+{
+  if ( pEdge == NULL ) { return ; }
+  SmTArray<SmEdgeuse*> sEUs ;
+  pEdge->GetEdgeuses( sEUs ) ;
+  for ( ULONG ii = 0 ; ii < m_vFilletSolvers.GetSize() ; ii++ )
+    {
+      SmTArray<SmFilletGeom*> sGeoms ;
+      m_vFilletSolvers[ii]->GetFilletGeoms( sGeoms ) ;
+      for ( ULONG jj = 0 ; jj < sGeoms.GetSize() ; jj++ )
+        {
+          for ( ULONG kk = 0 ; kk < sEUs.GetSize() ; kk++ )
+            {
+              ULONG lAt ;
+              SmFilletEdgeuse * pEU = (SmFilletEdgeuse*)sEUs[kk] ;
+              while ( sGeoms[jj]->m_vRefEUs .FindElement( pEU, lAt ) ) { sGeoms[jj]->m_vRefEUs .RemoveAt( lAt ) ; }
+              while ( sGeoms[jj]->m_vSideEUs.FindElement( pEU, lAt ) ) { sGeoms[jj]->m_vSideEUs.RemoveAt( lAt ) ; }
+            }
+        }
+    }
+} // end SmFilletExecutive::wl_EdgeGoing
 
 /*******************************************************************//**
 PURPOSE: Find all sequences of smoothly-meeting Filleted Edges,
@@ -4866,6 +5023,11 @@ SmStatus SmFilletExecutive::CreateSmoothEdgeSequence( SmTArray< SmFilletSolver* 
       }
 
       pE->SetCurve( pNewCurve, TRUE );  // TRUE: Delete existing curve.
+
+      // WASMLib: ...and the edge owns its new one (SetCurve leaves that to its caller). Without an owner, a ray fired
+      // while the fillet's faces are being stitched on asked a curve which edge it was, and went on with the answer:
+      // none. Rounds along edges that run on smoothly from one another crashed on it, now and then.
+      pNewCurve->SetOwner( pE );
   }
 
   return SM_SUCCESS;

@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmExtent1d.cpp
@@ -934,6 +936,12 @@ double SmExtent1d::PeriodicWrap
       SM_ASSERT( FALSE );
       return dValue;
     }
+
+  // WASMLib: a value many periods out (a solver's step flung far off the curve) is brought back in one go. A period at a
+  // time it took minutes, or for ever: the test above only catches a value so big that a period no longer changes it.
+  const double dPeriodsOut = floor( (dValue - m_dMin) / dPeriod ) ;
+  if ( smos_Fabs(dPeriodsOut) > 16.0 )
+    { dValue = dValue - dPeriodsOut * dPeriod ; }
 
   // push the value into the desired period
   // Since we snapped the original values, we have to snap each try as well. [B96]

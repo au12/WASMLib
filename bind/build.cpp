@@ -7,28 +7,38 @@
 //                 the extremes, and from their edges where that's exact
 //   brepFromFaces a solid (or shell) from faces given as NURBS surfaces bounded by loops of NURBS curves — a shape
 //                 from another kernel brought into SMLib (DadCAD's STEP and mesh imports, read by OpenCascade)
+//   brepFromMesh  a solid from a closed triangle mesh, a face for each flat area of it (flat.h)
 //   sweepPath     a profile swept along a path of several curves joined end to end, with mitred corners where the
 //                 path turns, the profile kept where it was drawn (SMLib's curve sweep takes one curve and moves the
 //                 profile onto it; its planar-path sweep re-places the profile)
 #include "wl.h"
-#include "geom.h"
+#include "flat.h"
 
 #include <SmBSplineCurve.h>
 #include <SmBSplineSurface.h>
+#include <SmCacheMgr.h>
 #include <SmCompositeCurve.h>
 #include <SmContext.h>
 #include <SmCurve.h>
 #include <SmExtent2d.h>
 #include <SmEdge.h>
 #include <SmFace.h>
+#include <SmFilletCorner.h>
 #include <SmPrimitiveCreation.h>
 #include <SmVertex.h>
+#include <WlOrdered.h>
 #include <SmRegion.h>
 #include <SmSurfTypes.h>
 #include <NL_Geometry.h>
 
+#include <SmEdgeuse.h>
+#include <SmLoop.h>
+
 #include <algorithm>
 #include <cmath>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -344,6 +354,73 @@ val mergeDisjoint(const val& breps) {
     WL_END("mergeDisjoint")
 }
 
+/// how two fillets that meet beside an unrounded edge of the other kind end (a pocket's rim, at its corners): run on until they
+/// meet (true, as it starts), or with a rounded patch between them, which SMLib makes on its own
+void mitredFillets(bool on) { SmFilletCorner::wl_bMitre = on ? TRUE : FALSE; }
+
+/**
+ * Lets go of what SMLib has worked out about a Brep's surfaces and curves and kept for next time (each divided into a tree of
+ * boxes), where one of those takes more than `over` bytes: it's worked out again if it's wanted again. A long thread's flank
+ * keeps 136 MB beside the 1 MB that says what it is, and so does every copy of the part it's been looked at in. How many bytes
+ * went.
+ */
+val dropCaches(const val& h, const val& over) {
+    WL_BEGIN
+    const SmBrep* b = wl::ptr<SmBrep>(h);
+    const double most = over.as<double>();
+    double gone = 0;
+    const auto drop = [&](const SmAObject* o) {
+        SmCacheObj* c = o ? o->GetCacheObj() : nullptr;
+        if (!c) return;
+        ULONG size = 0;
+        c->GetMemoryUsed(size);
+        if (size > most) { gone += size; SmCacheMgr::DeleteObjectsCache(o); }
+    };
+    SmTArray<SmFace*> fs;
+    b->GetFaces(fs);
+    for (ULONG i = 0; i < fs.GetSize(); ++i) drop(fs[i]->GetSurface());
+    SmTArray<SmEdge*> es;
+    b->GetEdges(es);
+    for (ULONG i = 0; i < es.GetSize(); ++i) drop(es[i]->GetCurve());
+    SmTArray<SmEdgeuse*> us;
+    b->GetEdgeuses(us);
+    for (ULONG i = 0; i < us.GetSize(); ++i) drop(us[i]->GetUVTrimCurve());
+    return val(gone);
+    WL_END("dropCaches")
+}
+/** How many control points its surfaces take between them: what a boolean or a round costs goes by them more than by its faces (a tapped hole is one face of 40 000). */
+double netPoints(const val& h) {
+    WL_BEGIN
+    const SmBrep* b = wl::ptr<SmBrep>(h);
+    SmTArray<SmFace*> fs;
+    b->GetFaces(fs);
+    double n = 0;
+    for (ULONG i = 0; i < fs.GetSize(); ++i) {
+        const SmSurface* s = fs[i]->GetSurface();
+        if (s && s->IsKindOf(SmBSplineSurface_TYPE)) n += double(((const SmBSplineSurface*)s)->GetNumberControlPoints(SM_SP_U)) * ((const SmBSplineSurface*)s)->GetNumberControlPoints(SM_SP_V);
+    }
+    return n;
+    WL_END("netPoints")
+}
+/** The box round a Brep's corners: all of it on the Brep, so never bigger than the box round the whole. [[min], [max]]; null without corners. */
+val cornerBox(const val& h) {
+    WL_BEGIN
+    const SmBrep* b = wl::ptr<SmBrep>(h);
+    SmTArray<SmVertex*> vs;
+    b->GetVertices(vs);
+    if (!vs.GetSize()) return val::null();
+    SmPoint3d lo = vs[0]->GetPoint(), hi = lo;
+    for (ULONG i = 1; i < vs.GetSize(); ++i) {
+        const SmPoint3d p = vs[i]->GetPoint();
+        lo.x = std::min(lo.x, p.x); lo.y = std::min(lo.y, p.y); lo.z = std::min(lo.z, p.z);
+        hi.x = std::max(hi.x, p.x); hi.y = std::max(hi.y, p.y); hi.z = std::max(hi.z, p.z);
+    }
+    val o = val::array();
+    o.set(0, wl::js(SmVector3d(lo.x, lo.y, lo.z)));
+    o.set(1, wl::js(SmVector3d(hi.x, hi.y, hi.z)));
+    return o;
+    WL_END("cornerBox")
+}
 /**
  * A Brep's bounding box, tight where it matters and quick where it doesn't. SMLib's quick box goes by control nets,
  * which bulge up to two fifths of a radius outside round faces turned off the axes — a turned cylinder's box comes
@@ -540,12 +617,70 @@ SmBSplineCurve* uv_trim(const SmSurface* srf, const SmCurve* c, bool closedU, bo
         }
         uv.Add(SmPoint3d(best.x, best.y, 0));
     }
+    // (one that started on the wrong side of the seam has gone all the way round outside the parameters: back in it goes)
+    double x0 = HUGE_VAL, x1 = -HUGE_VAL, y0 = HUGE_VAL, y1 = -HUGE_VAL;
+    for (ULONG i = 0; i < uv.GetSize(); ++i) { x0 = std::min(x0, uv[i].x); x1 = std::max(x1, uv[i].x); y0 = std::min(y0, uv[i].y); y1 = std::max(y1, uv[i].y); }
+    const auto turns = [](double lo, double hi, double from, double T) { const double m = 0.5 * (lo + hi); return m < from - 1e-9 * T ? std::ceil((from - m) / T - 1e-9) : m > from + T * (1 + 1e-9) ? -std::ceil((m - from) / T - 1 - 1e-9) : 0.0; };
+    const double du = closedU ? W * turns(x0, x1, dom.GetMin().x, W) : 0, dv = closedV ? H * turns(y0, y1, dom.GetMin().y, H) : 0;
+    if (du != 0 || dv != 0) for (ULONG i = 0; i < uv.GetSize(); ++i) uv[i] = SmPoint3d(uv[i].x + du, uv[i].y + dv, 0);
     SmBSplineCurve* out = nullptr;
     SmTArray<SmVector3d> none;
     if (SmBSplineCurve::CreateInterpolatingCurve(*SmApiGetOrCreateContext(), SM_CP_CHORDLENGTH, 2, 3, uv, none, nullptr, FALSE, out) != SM_SUCCESS) return nullptr;
     return out;
 }
 
+/**
+ * A seam's two sides, each on its own end of the surface's parameters. SMLib drops a face's edges onto its surface one
+ * by one, and an edge that isn't exactly on the surface's own seam (its ends in a file rounded to so many digits) lands
+ * on the same side both times: the face then encloses nothing (no area, no inside), though it looks made. Which side is
+ * which: the face is on the left of its outline (on the right, on a surface's back).
+ */
+void part_seams(SmFace* f, bool back) {
+    const SmSurface* srf = f->GetSurface();
+    if (srf->IsPlanar()) return;
+    const SmExtent2d dom = srf->GetNaturalUVDomain();
+    const bool cu = srf->IsClosed(dom, SM_SP_U) == TRUE, cv = srf->IsClosed(dom, SM_SP_V) == TRUE;
+    if (!cu && !cv) return;
+    const double W = dom.GetMax().x - dom.GetMin().x, H = dom.GetMax().y - dom.GetMin().y;
+    SmTArray<SmLoop*> ls;
+    f->GetLoops(ls);
+    WlOrderedMap<SmEdge*, std::vector<SmEdgeuse*>> uses;  // (in the order they're met, not by address)
+    for (ULONG i = 0; i < ls.GetSize(); ++i) { SmTArray<SmEdgeuse*> es; ls[i]->GetEdgeuses(es); for (ULONG k = 0; k < es.GetSize(); ++k) uses[es[k]->GetEdge()].push_back(es[k]); }
+    for (auto& [e, two] : uses) {
+        if (two.size() != 2 || !e || !e->GetCurve() || e->GetCurve()->IsDegenerate()) continue;
+        SmBSplineCurve* c[2] = {nullptr, nullptr};
+        SmPoint3d mid[2], a[2], z[2];
+        bool ok = true;
+        for (int i = 0; i < 2 && ok; ++i) {
+            ok = two[i]->GetOrCreateUVTrimCurve(c[i]) == SM_SUCCESS && c[i];
+            if (!ok) break;
+            const SmExtent1d iv = c[i]->GetNaturalInterval();
+            c[i]->EvaluatePoint(iv.GetMin(), a[i]); c[i]->EvaluatePoint(iv.GetMax(), z[i]); c[i]->EvaluatePoint(0.5 * (iv.GetMin() + iv.GetMax()), mid[i]);
+        }
+        if (!ok) continue;
+        const bool alongV = cu && (!cv || std::fabs(z[0].y - a[0].y) / H > std::fabs(z[0].x - a[0].x) / W);
+        const double T = alongV ? W : H, lo = alongV ? dom.GetMin().x : dom.GetMin().y, hi = lo + T;
+        const auto across = [&](const SmPoint3d& p) { return alongV ? p.x : p.y; };
+        // (each side at its own end already)
+        if (std::fabs(across(mid[0]) - across(mid[1])) > 0.5 * T && std::min(std::fabs(across(mid[0]) - lo), std::fabs(across(mid[0]) - hi)) < 1e-9 * T && std::min(std::fabs(across(mid[1]) - lo), std::fabs(across(mid[1]) - hi)) < 1e-9 * T) continue;
+        if (std::min(std::fabs(across(mid[0]) - lo), std::fabs(across(mid[0]) - hi)) > 1e-3 * T) continue;   // (an edge there and back across the face, not a seam)
+        for (int i = 0; i < 2; ++i) {
+            const bool fwd = two[i]->GetOrientation() == SM_OT_SAME;
+            const double run = (alongV ? z[i].y - a[i].y : z[i].x - a[i].x) * (fwd ? 1 : -1);
+            // going up along v the face is on the left: this is its far side in u; going up along u, its near side in v
+            const double at = ((run > 0) == alongV) != back ? hi : lo;
+            SmBSplineCurve* n = new (*SmApiGetOrCreateContext()) SmBSplineCurve(*c[i]);
+            for (ULONG k = 0; k < n->GetNumberControlPoints(); ++k) {
+                SmPoint3d q;
+                double w = 1;
+                n->GetControlPoint(SM_CP_NON_RATIONAL, k, q, w);
+                if (alongV) q.x = at; else q.y = at;
+                n->SetControlPoint(SM_CP_NON_RATIONAL, k, q, 1);
+            }
+            two[i]->SetUVTrimCurve(n, 0.0, TRUE);
+        }
+    }
+}
 /**
  * A solid from faces made elsewhere. `faces`: [{ surface, reversed, loops: [{ curves, senses }] }] — each face's
  * surface (NURBS), whether the material is on the side its normal points away from (`reversed`), and its boundary:
@@ -558,6 +693,69 @@ SmBSplineCurve* uv_trim(const SmSurface* srf, const SmCurve* c, bool closedU, bo
  * faces were made, failed: indexes of faces that couldn't be, areas (with opts.areas): one per face, NaN for the
  * rest and for those that failed }.
  */
+/**
+ * The edges that a file, or whoever made the faces, says are one (`ids`), made one — whatever is left is then sewn by how
+ * close it comes. Looked for by closeness alone, a solid with an edge shorter than its corners are off lost faces, and one
+ * whose edges are a few hundredths apart didn't close. `most`: how far apart two of the same name may lie at their ends
+ * and in the middle; further than that they're left alone. Gives how many were joined.
+ */
+int glue_named(SmBrep* brep, std::unordered_map<std::string, std::vector<SmEdge*>>& named, double most) {
+    struct Run { SmEdge* e; SmPoint3d p[5]; };
+    struct Fit { double gap; bool turned; };
+    const auto run = [](SmEdge* e) {
+        Run r; r.e = e;
+        const SmExtent1d iv = e->GetInterval();
+        for (int i = 0; i < 5; ++i) e->GetCurve()->EvaluatePoint(iv.GetMin() + 0.25 * i * iv.GetLength(), r.p[i]);
+        return r;
+    };
+    const auto fit = [&](const Run& a, const Run& b) {
+        double same = std::max(len(a.p[0] - b.p[0]), len(a.p[4] - b.p[4])), back = std::max(len(a.p[0] - b.p[4]), len(a.p[4] - b.p[0]));
+        // (a closed edge, or one whose ends all but meet: by the way it runs as well)
+        if (std::fabs(back - same) < 1e-6 + 0.1 * len(a.p[0] - a.p[4])) { same += 1e-3 * len(a.p[1] - b.p[1]); back += 1e-3 * len(a.p[1] - b.p[3]); }
+        double t = 0, d = 0; SmPoint3d on;
+        if (std::min(same, back) > most || SmApiCurveClosestPoint(b.e->GetCurve(), a.p[2], on, t, d) != SM_SUCCESS) return Fit{1e300, false};
+        return Fit{std::max(std::min(same, back), d), back < same};
+    };
+    int joined = 0;
+    // (asked for once: gluing two corners looked through every edge of the part for those that belong to no face, and with
+    // 6 765 facets to put together that was more than half the time)
+    SmTArray<SmEdge*> all, wires;
+    brep->GetEdges(all);
+    for (ULONG i = 0; i < all.GetSize(); ++i) if (all[i]->IsWire()) wires.Add(all[i]);
+    for (auto& [id, es] : named) {
+        std::vector<Run> rs;
+        for (SmEdge* e : es) rs.push_back(run(e));
+        while (rs.size() > 1) {
+            // the two that lie closest; none of them if a third lies there too (solids touching along an edge: which goes
+            // with which is a matter of the way round it, and left to the sewing)
+            size_t i = 0, j = 0; Fit f{1e300, false};
+            for (size_t p = 0; p < rs.size(); ++p) for (size_t q = p + 1; q < rs.size(); ++q) { const Fit g = fit(rs[p], rs[q]); if (g.gap < f.gap) { f = g; i = p; j = q; } }
+            if (f.gap > most) break;
+            const Run keep = rs[i], drop = rs[j];
+            rs.erase(rs.begin() + j); rs.erase(rs.begin() + i);
+            const size_t left = rs.size();
+            rs.erase(std::remove_if(rs.begin(), rs.end(), [&](const Run& r) { return fit(keep, r).gap < std::max(1e-4, 3 * f.gap); }), rs.end());
+            if (rs.size() < left) continue;
+            SmVertex *ka = nullptr, *kb = nullptr, *da = nullptr, *db = nullptr;
+            keep.e->GetVertices(ka, kb);
+            drop.e->GetVertices(da, db);
+            if (f.turned) std::swap(da, db);
+            if (!ka || !kb || !da || !db || (ka == kb) != (da == db)) continue;
+            // (end to end already, as in a part a twentieth of a millimetre across, where everything's as near as anything: joined, the one edge would
+            // be left with no length, and its other corner gone from under it)
+            if (ka != kb && (da == kb || db == ka)) continue;
+            if (ka != da && brep->GlueVertices(ka, da, &wires) != SM_SUCCESS) continue;
+            keep.e->GetVertices(ka, kb);
+            drop.e->GetVertices(da, db);
+            if (f.turned) std::swap(da, db);
+            if (!ka || !kb || !da || !db || (ka == kb) != (da == db) || (ka != kb && db == ka)) continue;
+            if (kb != db && brep->GlueVertices(kb, db, &wires) != SM_SUCCESS) continue;
+            if (brep->GlueEdgesGeneral(keep.e, f.turned ? SM_OT_OPPOSITE : SM_OT_SAME, f.gap, TRUE, drop.e) == SM_SUCCESS) joined++;
+        }
+    }
+    return joined;
+}
+
 val brepFromFaces(const val& faces, double tol, const val& opts) {
     WL_BEGIN
     const SmContext* ctx = SmApiGetOrCreateContext();
@@ -573,33 +771,52 @@ val brepFromFaces(const val& faces, double tol, const val& opts) {
         for (unsigned i = 0; i < na; ++i) { const unsigned k = a[i].as<unsigned>(); if (k < nf) measured[k] = 1; }
     }
     val areas = val::array();
-    int made = 0;
+    int made = 0, named_ = 0, joined = 0;
+    // which edge of the part each curve is (loops[].ids), by the curve: the faces' edges keep the curves they're given
+    std::unordered_map<std::string, std::vector<SmEdge*>> named;
+    // (worked out once the faces are sewn together: the sums make a face's trim curves, and faces that have been looked at
+    // sew differently from those that haven't — parts that close stayed open)
+    std::vector<std::pair<unsigned, SmFace*>> toMeasure;
     auto measure = [&](unsigned fi, SmFace* face) {
         if (!wantAreas) return;
-        if (!measured[fi]) { areas.set(fi, NAN); return; }
-        double a = NAN;
-        if (face && SmApiFaceComputeArea(face, 1e-4, a) != SM_SUCCESS) a = NAN;
-        areas.set(fi, a);
+        areas.set(fi, NAN);
+        if (measured[fi] && face) toMeasure.push_back({fi, face});
     };
     try {
         const unsigned nf = faces["length"].as<unsigned>();
+        // (the faces whose curves stray off their surface: MakeFaceWithCurves gives up on one half way and leaves its edges
+        // in the Brep, belonging to nothing — which is then no solid, however well the rest closes. So they're made again
+        // from the start, those the other way at once.)
+        std::vector<char> astray(nf, 0);
+        for (bool again = true; again;) {
+        again = false;
         for (unsigned fi = 0; fi < nf; ++fi) {
             const val f = faces[fi];
             SmBSplineSurface* srf = nullptr;
             SmTArray<SmCurve*> curves;
             SmTArray<SmOrientType> orients;
             SmTArray<ULONG> loops;
+            std::unordered_map<const SmCurve*, std::string> names;
             try {
                 srf = nurbs_surface(f["surface"]);
                 const val ls = f["loops"];
                 const unsigned nl = ls["length"].as<unsigned>();
                 for (unsigned li = 0; li < nl; ++li) {
-                    const val cs = ls[li]["curves"], ss = ls[li]["senses"];
+                    const val cs = ls[li]["curves"], ss = ls[li]["senses"], is = ls[li]["ids"];
+                    const bool known = !is.isUndefined() && !is.isNull();
                     const unsigned nc = cs["length"].as<unsigned>();
                     ULONG count = 0;
                     for (unsigned ci = 0; ci < nc; ++ci) {
                         const val spec = cs[ci];
                         SmBSplineCurve* c = nurbs_curve(spec);
+                        std::string name;
+                        if (known) {
+                            // (a piece of an edge, "id/2", goes by the edge's name; a name of its own, "-…", is nobody else's)
+                            const val id = is[ci];
+                            name = id.isNumber() ? std::to_string((long long)id.as<double>()) : id.isString() ? id.as<std::string>() : "-";
+                            name = name.substr(0, name.find('/'));
+                            if (name[0] != '-') names[c] = name;
+                        }
                         if (spec["from"].isUndefined() || spec["from"].isNull()) {
                             curves.Add(c);
                             orients.Add(ss[ci].as<int>() < 0 ? SM_OT_OPPOSITE : SM_OT_SAME);
@@ -631,6 +848,7 @@ val brepFromFaces(const val& faces, double tol, const val& opts) {
                             curves.Add(c); piece(c, std::min(t0, t1), std::max(t0, t1), along); count++;
                         } else {                                   // across the start of a closed curve
                             SmBSplineCurve* c2 = new (*SmApiGetOrCreateContext()) SmBSplineCurve(*c);
+                            if (names.count(c)) names[c2] = name;
                             if (along) {
                                 curves.Add(c);  piece(c, t0, iv.GetMax(), true);
                                 curves.Add(c2); piece(c2, iv.GetMin(), t1, true);
@@ -658,13 +876,32 @@ val brepFromFaces(const val& faces, double tol, const val& opts) {
                 else { failed.call<void>("push", fi); measure(fi, nullptr); }
                 continue;
             }
+            // (which edge each curve is, and where it runs)
+            struct Mark { const SmCurve* like; std::string name; SmPoint3d a, b; };
+            std::vector<Mark> marks;
+            std::vector<std::unique_ptr<SmCurve>> likes;  // (MakeFaceWithCurves takes over the curves it's given)
+            for (ULONG k = 0; k < curves.GetSize(); ++k) {
+                const auto it = names.find(curves[k]);
+                if (it == names.end()) continue;
+                const SmExtent1d iv = curves[k]->GetNaturalInterval();
+                Mark q{nullptr, it->second, {}, {}};
+                curves[k]->EvaluatePoint(iv.GetMin(), q.a); curves[k]->EvaluatePoint(iv.GetMax(), q.b);
+                SmCurve* cc = nullptr;
+                if (curves[k]->Copy(*ctx, cc) != SM_SUCCESS || !cc) continue;
+                likes.push_back(std::unique_ptr<SmCurve>(cc));
+                q.like = cc;
+                marks.push_back(q);
+            }
             // (kept for the second try: MakeFaceWithCurves takes the surface and curves over, whether or not it succeeds)
             SmTArray<SmCurve*> copies;
             for (ULONG k = 0; k < curves.GetSize(); ++k) { SmCurve* cc = nullptr; if (curves[k]->Copy(*ctx, cc) == SM_SUCCESS) copies.Add(cc); }
             SmBSplineSurface* srf2 = new (*ctx) SmBSplineSurface(*srf);
             const SmOrientType side = f["reversed"].as<bool>() ? SM_OT_OPPOSITE : SM_OT_SAME;
-            SmStatus st = brep->MakeFaceWithCurves(nullptr, loops, &curves, nullptr, orients, noPoints, srf,
-                srf->GetNaturalUVDomain(), side, newRegion, newShell, newFace);
+            SmStatus st = SM_ERR;
+            if (!astray[fi])
+                st = brep->MakeFaceWithCurves(nullptr, loops, &curves, nullptr, orients, noPoints, srf, srf->GetNaturalUVDomain(), side, newRegion, newShell, newFace);
+            else { delete srf; for (ULONG k = 0; k < curves.GetSize(); ++k) delete curves[k]; }
+            if (!astray[fi] && (st != SM_SUCCESS || !newFace)) { astray[fi] = 1; again = true; }
             if ((st != SM_SUCCESS || !newFace) && copies.GetSize() == curves.GetSize()) {
                 // WASMLib: the curves stray off the surface: trim curves worked out on it instead (uv_trim)
                 const SmExtent2d dom = srf2->GetNaturalUVDomain();
@@ -681,22 +918,75 @@ val brepFromFaces(const val& faces, double tol, const val& opts) {
             }
             for (ULONG k = 0; k < copies.GetSize(); ++k) delete copies[k];
             delete srf2;
-            if (st == SM_SUCCESS && newFace) { made++; measure(fi, newFace); }
+            if (st == SM_SUCCESS && newFace && !marks.empty()) {
+                SmTArray<SmEdge*> es;
+                newFace->GetEdges(es);
+                // (known by where it runs. An edge keeps the curve it was given as a rule, but where the curves were made
+                // again the ones given are gone, and a new one can sit where another used to: told apart by address, edges
+                // got one another's names, different ones each time the same file was read)
+                std::vector<char> used(marks.size(), 0);
+                for (ULONG k = 0; k < es.GetSize(); ++k) {
+                    if (!es[k]->GetCurve()) continue;
+                    const SmExtent1d iv = es[k]->GetInterval();
+                    SmPoint3d a, b, m;
+                    es[k]->GetCurve()->EvaluatePoint(iv.GetMin(), a); es[k]->GetCurve()->EvaluatePoint(iv.GetMax(), b); es[k]->GetCurve()->EvaluatePoint(iv.Evaluate(0.5), m);
+                    int best = -1; double near = std::max(0.05, 10 * tol);
+                    for (size_t q = 0; q < marks.size(); ++q) {
+                        if (used[q]) continue;
+                        double d = std::min(std::max(len(a - marks[q].a), len(b - marks[q].b)), std::max(len(a - marks[q].b), len(b - marks[q].a))), t = 0, off = 0;
+                        SmPoint3d on;
+                        if (d < near && SmApiCurveClosestPoint(marks[q].like, m, on, t, off) == SM_SUCCESS && (d = std::max(d, off)) < near) { near = d; best = int(q); }
+                    }
+                    if (best >= 0) { used[best] = 1; named[marks[best].name].push_back(es[k]); ++named_; }
+                }
+            }
+            if (st == SM_SUCCESS && newFace) { part_seams(newFace, side == SM_OT_OPPOSITE); made++; measure(fi, newFace); }
             else { failed.call<void>("push", fi); measure(fi, nullptr); }
         }
+            if (!again) break;
+            delete brep;
+            brep = nullptr;
+            brep = new (*ctx) SmBrep();
+            failed = val::array(); areas = val::array(); toMeasure.clear();
+            made = named_ = 0;
+            named.clear();
+        }
         // the faces were made apart: sew them along their shared edges, and turn them all outward
+        if (named_) joined = glue_named(brep, named, std::max(0.05, 10 * tol));
         wl::check(brep->StitchAndOrient(tol > 0 ? tol : -0.1), "SmBrep::StitchAndOrient");
         SmBoolean solid = FALSE;
         SmApiBrepIsManifoldSolid(brep, solid);
+        if (!toMeasure.empty()) {
+            // (a face the sewing took out, thinner than its reach, has no area any more)
+            SmTArray<SmFace*> left;
+            brep->GetFaces(left);
+            std::unordered_set<const SmFace*> there;
+            for (ULONG k = 0; k < left.GetSize(); ++k) there.insert(left[k]);
+            for (const auto& [fi, face] : toMeasure) {
+                double a = NAN;
+                if (there.count(face) && SmApiFaceComputeArea(face, 1e-4, a) == SM_SUCCESS) areas.set(fi, a);
+            }
+        }
         val o = val::object();
         o.set("brep", wl::handle(brep));
         o.set("solid", bool(solid));
         o.set("faces", made);
+        o.set("named", named_);
+        o.set("joined", joined);
         o.set("failed", failed);
         if (wantAreas) o.set("areas", areas);
         return o;
     } catch (...) { delete brep; throw; }
     WL_END("brepFromFaces")
+}
+
+// ---------------------------------------------------------------- brepFromMesh
+/** a solid from a closed triangle mesh, its flat areas one face each (`apart`: every triangle a face): see flat.h. null when it isn't closed */
+val brepFromMesh(const val& vs, const val& fs, bool apart) {
+    WL_BEGIN
+    SmBrep* b = wlflat::solid_from_mesh(*SmApiGetOrCreateContext(), emscripten::convertJSArrayToNumberVector<double>(vs), emscripten::convertJSArrayToNumberVector<unsigned>(fs), apart);
+    return b ? wl::handle(b) : val::null();
+    WL_END("brepFromMesh")
 }
 
 }  // namespace
@@ -1058,8 +1348,13 @@ val sweepPath(const val& profileV, const val& pathV, double tol, double cornerDe
 
 EMSCRIPTEN_BINDINGS(wasmlib_build) {
     function("brepFromFaces", &brepFromFaces);
+    function("brepFromMesh", &brepFromMesh);
     function("sweepPath", &sweepPath);
     function("brepBox", &brepBox);
+    function("dropCaches", &dropCaches);
+    function("cornerBox", &cornerBox);
+    function("netPoints", &netPoints);
+    function("mitredFillets", &mitredFillets);
     function("screwSweep", &screwSweep);
     function("mergeDisjoint", &mergeDisjoint);
 }

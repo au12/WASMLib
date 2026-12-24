@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmShapeSolver.cpp
@@ -16,6 +18,14 @@
 #include <SmCacheMgrBrep.h>
 #include <SmBrepCache.h>
 #include <SmGraphicsExtern.h>
+
+// WASMLib: the edge or face whose box stands for a piece of geometry: its curve's or surface's owner, or the edge or
+// face itself when nobody owns it. That happens for a moment while edges are glued (a fillet's faces stitched on), and
+// a ray fired just then, to see whether a region has split in two, read an edge through an owner that wasn't there:
+// a crash in a native build, and in WebAssembly, where address 0 can be read, a box round nothing.
+static SmEdge * wl_BoxOwner(SmEdge *pE) { SmCurve   *pC = pE->GetCurve();   return (pC && pC->GetOwner() && pC->GetOwner()->IsKindOf(SmEdge_TYPE)) ? (SmEdge *)pC->GetOwner() : pE; }
+static SmFace * wl_BoxOwner(SmFace *pF) { SmSurface *pS = pF->GetSurface(); return (pS && pS->GetOwner() && pS->GetOwner()->IsKindOf(SmFace_TYPE)) ? (SmFace *)pS->GetOwner() : pF; }
+
 
 /*******************************************************************//**
 PURPOSE: Constructor for the Shape object.  Note that a shape needs
@@ -87,7 +97,7 @@ SmBoolean bDebugMe = FALSE;
       pTopo = pFace;
       m_vFaces.AddUnique(pFace);
       SmExtent3d sBBox;
-      SE(((SmFace *)pFace->GetSurface()->GetFace())->CalculateBoundingBox(sBBox));
+      SE(wl_BoxOwner(pFace)->CalculateBoundingBox(sBBox));
       sBBoxUnion.Union(sBBox,sBBoxUnion);
 
       // Load edge->curves of the face
@@ -95,7 +105,7 @@ SmBoolean bDebugMe = FALSE;
       for (j=0; j<sEdges.GetSize(); j++) 
         {
           SmEdge *pE = sEdges[j];
-          SE(((SmEdge *)pE->GetCurve()->GetOwner())->CalculateBoundingBox(&sBBox));
+          SE(wl_BoxOwner(pE)->CalculateBoundingBox(&sBBox));
           sBBoxUnion.Union(sBBox,sBBoxUnion);
         }
     }
@@ -107,7 +117,7 @@ SmBoolean bDebugMe = FALSE;
       pTopo = pEdge;
       m_vEdges.AddUnique(pEdge);
       SmExtent3d sBBox;
-      SE(((SmEdge *)pEdge->GetCurve()->GetOwner())->CalculateBoundingBox(&sBBox));
+      SE(wl_BoxOwner(pEdge)->CalculateBoundingBox(&sBBox));
       sBBoxUnion.Union(sBBox,sBBoxUnion);
     }
 
@@ -178,7 +188,7 @@ SmBoolean bDebugMe = FALSE;
               // gwc: pEdge will be pE for regular edges but will be the
               //      composite edge for composite edges.
               //      Why the difference here?
-              SmEdge *pEdge = SM_REINTERPRET_CAST(SmEdge*,pCurve->GetOwner());
+              SmEdge *pEdge = wl_BoxOwner(pE);
               SE(pCurve->CalculateBoundingBox(pEdge->GetInterval(),&sEBBox));
               SE(m_pCurveTree->AddToSpatialTree(sEBBox,pCurve));
             }
@@ -197,7 +207,7 @@ SmBoolean bDebugMe = FALSE;
               // gwc: pFace will be pF for regular faces but will be the
               //      composite Face for composite Faces.
               //      Why the difference here?
-              SmFace *pFace = SM_REINTERPRET_CAST(SmFace*,pSurface->GetOwner());
+              SmFace *pFace = wl_BoxOwner(pF);
               SE(pFace->CalculateBoundingBox(sFBBox));
               SE(m_pSurfaceTree->AddToSpatialTree(sFBBox,pSurface));
             }
@@ -217,7 +227,7 @@ SmBoolean bDebugMe = FALSE;
           // gwc: pFace will be pF for regular faces but will be the
           //      composite Face for composite Faces.
           //      Why the difference here?
-          SmFace *pFace2 = SM_REINTERPRET_CAST(SmFace*,pSurface->GetOwner());
+          SmFace *pFace2 = wl_BoxOwner(pFace);
           SE(pFace2->CalculateBoundingBox(sFBBox));
           SE(m_pSurfaceTree->AddToSpatialTree(sFBBox,pSurface));
 
@@ -235,7 +245,7 @@ SmBoolean bDebugMe = FALSE;
               // gwc: pEdge will be pE for regular edges but will be the
               //      composite edge for composite edges.
               //      Why the difference here?
-              SmEdge *pEdge2 = SM_REINTERPRET_CAST(SmEdge*,pCurve->GetOwner());
+              SmEdge *pEdge2 = wl_BoxOwner(pE);
               SE(pCurve->CalculateBoundingBox(pEdge2->GetInterval(),&sEBBox));
               SE(m_pCurveTree->AddToSpatialTree(sEBBox,pCurve));
             }
@@ -266,7 +276,7 @@ SmBoolean bDebugMe = FALSE;
           // gwc: pEdge will be pE for regular edges but will be the
           //      composite edge for composite edges.
           //      Why the difference here?
-          SmEdge *pEdge2 = SM_REINTERPRET_CAST(SmEdge*,pCurve->GetOwner());
+          SmEdge *pEdge2 = wl_BoxOwner(pEdge);
           SE(pCurve->CalculateBoundingBox(pEdge2->GetInterval(),&sEBBox));
           SE(m_pCurveTree->AddToSpatialTree(sEBBox,pCurve));
 

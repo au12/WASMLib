@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /*******************************************************************//**
 * FILE NAME --- SmFilletCorner.h
@@ -194,6 +196,8 @@ public:
 
   // simple assignments
   void SetBevel         ( SmBoolean bIsBevel )  { m_bBevel          = bIsBevel; }
+  static SmBoolean wl_bMitre;                   // WASMLib: two fillets beside an edge that goes the other way (a pocket's rim, at
+                                                //          its corners) run on until they meet, not joined by a rounded patch
   void SetSetBackDist   ( double dSetBackDist ) { m_dSetBackDist    = dSetBackDist; }
   void SetCalcAsConstRad( SmBoolean bConst )    { m_bCalcAsConstRad = bConst; }
   void SetStatus        ( SmFilStatus eStatus ) { m_eStatus         = eStatus; }

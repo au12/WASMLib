@@ -1,6 +1,6 @@
 {
   "name": "wasmlib",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "NVIDIA's SMLib B-rep solid modelling kernel (usd-brep) compiled to WebAssembly: all of SM_API, plus a batched object layer",
   "type": "module",
   "main": "./dist/wasmlib.mjs",

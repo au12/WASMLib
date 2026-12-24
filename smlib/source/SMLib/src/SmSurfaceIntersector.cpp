@@ -4572,6 +4572,38 @@ SmBoolean bDebugMe = FALSE;
                   rbDone           = TRUE;
                   return SM_SUCCESS;
                 }
+
+              // WASMLib: or exactly at it, or on it seen from the other side of a seam. A loop that begins where it just
+              // touches the seam of a ball, a rod or a ring steps right onto its start again (a step that would go over the
+              // seam is cut short there), and the test above only counts a place between two steps: it went by unnoticed, and
+              // the loop was followed round and round to the limit of 5,000 points, four and a half times for one, and left
+              // with a loose end in the middle and close to the truth nowhere.
+              SmTsectPnt sStart(*m_pStartPoint) ;
+              SmBoolean  bAcross = FALSE ;
+              for(ULONG lSrf=0; lSrf<2; lSrf++)
+                {
+                  const SmExtent2d sWhole = m_cpSurface[lSrf]->GetNaturalUVDomain() ;
+                  for(int iDir=0; iDir<2; iDir++)
+                    {
+                      const double dPeriod = sWhole.GetMax()[iDir] - sWhole.GetMin()[iDir] ;
+                      const double dOff    = rNextTSP.UVPos(lSrf)[iDir] - sStart.UVPos(lSrf)[iDir] ;
+                      if(   smos_Fabs(dOff) > 0.5*dPeriod
+                         && m_cpSurface[lSrf]->IsClosed(sWhole, iDir == 0 ? SM_SP_U : SM_SP_V))
+                        {
+                          sStart.UVPos(lSrf)[iDir] += dOff > 0.0 ? dPeriod : -dPeriod ;
+                          bAcross = TRUE ;
+                        }
+                    }
+                }
+              if(   sStart.CrvDeriv().Dot(rNextTSP.CrvDeriv()) > 0.0
+                 && (   sStart.CrvPos().DistanceBetween(rNextTSP.CrvPos()) <= m_dThisApproxTol3d
+                     || (bAcross && sm_IsPointOnCurve(sStart, *pPrev1, rNextTSP, m_dThisApproxTol3d))))
+                {
+                  SER(sm_UpdateTsectPoint(pPrev1, rNextTSP, &sStart, *this));
+                  m_bCurveIsClosed = TRUE;
+                  rbDone           = TRUE;
+                  return SM_SUCCESS;
+                }
             }
         }
     } // end m_pStartPoint existence check
@@ -6537,6 +6569,10 @@ SmBoolean bDebugMe = FALSE ;
 // of some sort.
 //cbi.
       double dInputTraceDirection = m_dCurveTraceDirection ;
+      // WASMLib: with its start known, as FindInteriorCurves does: a loop that only touches the edge of a surface where it
+      // begins (the seam of a ball, a rod or a ring) comes back to that place, and has to be told from one that runs from
+      // edge to edge
+      SmTemporaryChangeValue<SmTsectPnt*> sKnownStart(m_pStartPoint, pStartTSP) ;
       if (TraceCurve(*pStartTSP, s3DCurves) == SM_SUCCESS) 
         {
           // special case - StartPoint's UVTangent is tangent to the Surface domain boundary,

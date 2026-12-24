@@ -19,6 +19,9 @@
 #include <SmBSplineSurface.h>
 #include <SmTArray.h>
 #include <SmTrimSrfCache.h>
+#include <vector>    // WASMLib
+#include <algorithm> // WASMLib
+#include <memory>    // WASMLib
 #include <SmGeomUtility.h>
 #include <SmCrvOnSurf.h>
 #include <SmCompositeCurve.h>
@@ -1647,6 +1650,7 @@ struct SmLoopOrientationSampler
   double         m_dWidth, m_dHeight;
   SmBoolean      m_bClosedU, m_bClosedV;
   ULONG          m_lSamples;
+  ULONG          m_lLimit;        // WASMLib: grows with the loop (was sm_lLoopOrientationSampleLimit whatever its length)
   SmStatus       m_eSampleStatus;
   double         m_dAngle, m_dArea, m_dError;
   SmPoint2d      m_sBase;
@@ -1664,6 +1668,7 @@ struct SmLoopOrientationSampler
       m_bClosedU(rSurface.IsClosed(m_sSurfDomain, SM_SP_U)),
       m_bClosedV(rSurface.IsClosed(m_sSurfDomain, SM_SP_V)),
       m_lSamples(0),
+      m_lLimit(sm_lLoopOrientationSampleLimit),
       m_eSampleStatus(SM_SUCCESS),
       m_dAngle(0.0),
       m_dArea(0.0),
@@ -1685,7 +1690,7 @@ struct SmLoopOrientationSampler
      const SmLoopOrientationSample *pPrevious, // in : previous sample, NULL for the first drop
      SmLoopOrientationSample       &rSample)   // out: raw and continuous UV sample
   {
-    if(++m_lSamples > sm_lLoopOrientationSampleLimit) { return FALSE; }
+    if(++m_lSamples > m_lLimit) { return FALSE; }
     SmPoint3d sPoint;
     m_eSampleStatus = rCurve.EvaluatePoint(dParam, sPoint);
     if(m_eSampleStatus != SM_SUCCESS) { return FALSE; }
@@ -1993,6 +1998,19 @@ SmBoolean bDebugMe = FALSE ;
     { return SM_SUCCESS; }
   SmLoopOrientationSampler sSampler(*this, *pSurfCopy);
 
+  // WASMLib: as many samples as the loop's knots want. The outline of a thread cut lengthwise has 5 000 spans, looked at in
+  // twelve places each at the least: past 65 536 the answer was "unknown", which is taken for a hole, and the two halves of
+  // the face had their sides swapped (a flat along a threaded rod left the block it was cut with, inside out, and said it
+  // was a sound solid).
+  ULONG lSpans = 0;
+  for(lEdgeuse=0; lEdgeuse<sEdgeuses.GetSize(); ++lEdgeuse)
+    {
+      const SmCurve *pCurve = sEdgeuses[lEdgeuse]->GetEdge()->GetCurve();
+      SmTArray<double> sKnots;
+      if(pCurve != NULL && pCurve->GetKnots(sKnots) == SM_SUCCESS) { lSpans += sKnots.GetSize(); }
+    }
+  sSampler.m_lLimit = smos_Max((ULONG)sm_lLoopOrientationSampleLimit, 64*lSpans);
+
   // Use dimensionless UV area, translated near the loop to avoid cancellation.
   // Error estimates below are refinement differences, not certified bounds.
   const double dAreaFloor = 1e-8;
@@ -2031,13 +2049,13 @@ SmBoolean bDebugMe = FALSE ;
                 (sSpan,        // in : one knot span
                  0.0,          // in : chord-height tolerance
                  dAngle,       // in : angle tolerance in degrees
-                 3,            // in : minimum number of segments
+                 sBreaks.GetSize() > 16 ? 1 : 3, // in : minimum number of segments (WASMLib: was 3 however many spans there are)
                  &sSpanParams)); // out: sample parameters
               for(ULONG lParam=0; lParam<sSpanParams.GetSize(); ++lParam)
                 if(sSpanParams[lParam] > sParams.GetLast() && sSpanParams[lParam] < sSpan.GetMax())
                   { sParams.Add(sSpanParams[lParam]); }
               sParams.Add(sSpan.GetMax());
-              if(sParams.GetSize() > sm_lLoopOrientationSampleLimit) { return SM_SUCCESS; }
+              if(sParams.GetSize() > sSampler.m_lLimit) { return SM_SUCCESS; }
             }
 
           SmLoopOrientationSample sStart;
@@ -2080,7 +2098,13 @@ SmBoolean bDebugMe = FALSE ;
          || (sSampler.m_bClosedV && smos_Fabs(sPrevious.m_sUV.y-sFirst.m_sUV.y) > 0.5*sSampler.m_sSurfDomain.YLength()))
         { return SM_SUCCESS; }
       sSampler.m_dArea += sSampler.SignedArea(sPrevious, sFirst);
-      if(smos_Fabs(sSampler.m_dArea) > 8.0*sSampler.m_dError+dAreaFloor)
+      // WASMLib: a loop that's tiny beside its face (the corner of a box a thousandth of a millimetre out of a cone) has less
+      // than the floor's share of the face, however plainly it goes round: held to a share of its own box then. Unknown, it
+      // was taken for a hole in what was left inside it, and the two pieces' sides were swapped.
+      const double dLoopWidth  = sSampler.m_sBounds.IsInit() ? 0.0 : sSampler.m_sBounds.XLength()/dWidth;
+      const double dLoopHeight = sSampler.m_sBounds.IsInit() ? 0.0 : sSampler.m_sBounds.YLength()/dHeight;
+      const double dOwnFloor   = smos_Max(1e-3*dLoopWidth*dLoopHeight, 1e-10*smos_Max(dLoopWidth, dLoopHeight));
+      if(smos_Fabs(sSampler.m_dArea) > 8.0*sSampler.m_dError+(dOwnFloor > 0.0 ? smos_Min(dAreaFloor, dOwnFloor) : dAreaFloor))
         {
           reLoopOrient = sSampler.m_dArea > 0.0 ? SM_OT_SAME : SM_OT_OPPOSITE;
           return SM_SUCCESS;
@@ -6093,6 +6117,349 @@ SmBoolean bDebugMe = FALSE;
 } // end SmODEAreaIFEO::Evaluate
 
 /*******************************************************************//**
+WASMLib: PURPOSE: what lies under a trimmed face's outline, by Gauss's rule.
+
+NOTES: ComputePreciseProperties stepped along the outline, and from the face's
+  edge up to it at every step, with a Runge-Kutta solver held to a part in a
+  thousand of the face: a D-shaped slab weighed 0.6% too much, a thread 0.3% too
+  little. What's summed is smooth except where the surface or the outline turns a
+  corner (a knot as deep as the degree), and there a few points of Gauss's rule
+  are right to ten figures. Across the surface: eight points to a stretch, of as
+  many knot spans as it takes (found once a face, at a few places). Along the
+  outline: Kronrod's fifteen points, a stretch halved until they agree with
+  Gauss's seven among them.
+***********************************************************************/
+class wl_GaussSums
+{
+    const SmSurface               & m_crSurface;
+    const SmPoint3d               & m_crOrigin;
+    const SmPrecisePropertyLayout & m_crLayout;
+    const SmTArray<double>        & m_crScale;      // what counts as one of each sum
+    double                          m_dTol;         // how close, as a share of that
+    double                          m_dMinV;
+    double                          m_dWide;        // the face's width, the outline's way
+    SmTArray<double>                m_sKnotsU;      // the surface's knots, the outline's way
+    SmTArray<double>                m_sCornersU;    // those where it can turn a corner
+    SmTArray<double>                m_sBreaks;      // the stretches across
+    int                             m_iPoints;      // 4 where the surface runs straight across, else 8
+    ULONG                           m_lN;
+    // a spline surface's own net, for running across it at one u: that's a curve, a tenth of the work of evaluating the
+    // surface at every point (a thread's side has 118 by 401 patches)
+    bool                            m_bNet;
+    // turned: across the surface's u and along its v. A face a thread leaves has a hundred stretches one way and two the
+    // other, and it's what's across that's gone over for every point of the outline
+    bool                            m_bTurned;
+    int                             m_iPu, m_iPv;
+    std::vector<double>             m_sKu, m_sKv, m_sNet;   // the knots as often as they count; x·w, y·w, z·w, w along v, row after row
+
+    // which of the surface's ways the outline goes (0) and what's across (1), a place by the two, and a point of the outline's two
+    SmSurfParamType Way( int i ) const { return (i == 0) == m_bTurned ? SM_SP_V : SM_SP_U; }
+    SmPoint2d At( double u, double v ) const { return m_bTurned ? SmPoint2d(v,u) : SmPoint2d(u,v); }
+    double Of( const SmPoint3d & p ) const { return m_bTurned ? p.y : p.x; }
+    double Over( const SmPoint3d & p ) const { return m_bTurned ? p.x : p.y; }
+    static int Span( const std::vector<double> & K, int p, double t, int iFrom )
+    {
+        const int n = int(K.size())-p-2;
+        if (t >= K[n+1]) { int k = n; while (k > p && K[k] >= K[k+1]) --k; return k; }
+        int k = smos_Max(iFrom,p);
+        if (K[k] > t) k = p;
+        if (k+1 <= n && t >= K[k+1]) { if (k+2 <= n && t < K[k+2]) return k+1; k = int(std::upper_bound(K.begin()+k,K.begin()+n+1,t)-K.begin())-1; }
+        return smos_Min(k,n);
+    }
+    static void Basis( const std::vector<double> & K, int p, int k, double t, double * N, double * D )
+    {
+        // (Cox and de Boor; the slopes from the functions one degree down)
+        double l[8], r[8], M[8];
+        N[0] = 1.0;
+        for (int j=1; j<=p; ++j) {
+            if (j == p) for (int i=0; i<p; ++i) M[i] = N[i];
+            l[j] = t-K[k+1-j]; r[j] = K[k+j]-t;
+            double c = 0.0;
+            for (int i=0; i<j; ++i) { const double q = N[i]/(r[i+1]+l[j-i]); N[i] = c+r[i+1]*q; c = l[j-i]*q; }
+            N[j] = c;
+        }
+        for (int i=0; i<=p; ++i) {
+            double d = 0.0;
+            if (i > 0) d += M[i-1]/(K[k+i]-K[k+i-p]);
+            if (i < p) d -= M[i]/(K[k+i+1]-K[k+i+1-p]);
+            D[i] = p*d;
+        }
+    }
+    void TakeNet( const SmSurface & crSurface )
+    {
+        m_bNet = false;
+        if (crSurface.GetType() != SmBSplineSurface_TYPE) return;
+        const SmBSplineSurface & S = (const SmBSplineSurface &)crSurface;
+        ULONG nu = 0, nv = 0; SmTArray<SmPoint3d> sPts; SmTArray<double> sW, sK[2]; SmTArray<ULONG> sM[2];
+        m_iPu = int(S.GetDegree(Way(0))); m_iPv = int(S.GetDegree(Way(1)));
+        if (m_iPu < 1 || m_iPv < 1 || m_iPu > 6 || m_iPv > 6) return;
+        if (S.GetKnots(Way(0),sK[0],&sM[0]) != SM_SUCCESS || S.GetKnots(Way(1),sK[1],&sM[1]) != SM_SUCCESS) return;
+        if (S.GetControlPointNet(nu,nv,sPts,sW) != SM_SUCCESS || sPts.GetSize() != nu*nv || (sW.GetSize() && sW.GetSize() != nu*nv)) return;
+        if (m_bTurned) { const ULONG n = nu; nu = nv; nv = n; }
+        for (int w=0; w<2; ++w) {
+            std::vector<double> & K = w ? m_sKv : m_sKu; K.clear();
+            for (ULONG i=0; i<sK[w].GetSize(); ++i) for (ULONG c=0; c<sM[w][i]; ++c) K.push_back(sK[w][i]);
+        }
+        if (m_sKu.size() != nu+m_iPu+1 || m_sKv.size() != nv+m_iPv+1) return;
+        // (which way the net is laid out: whichever of the two gives the surface's own points)
+        for (int iWay=0; iWay<2 && !m_bNet; ++iWay) {
+            m_sNet.resize(4*nu*nv);
+            for (ULONG i=0; i<nu; ++i) for (ULONG j=0; j<nv; ++j) {
+                const ULONG at = iWay ? i*nv+j : j*nu+i; const double w = sW.GetSize() ? sW[at] : 1.0; double * q = &m_sNet[4*(i*nv+j)];
+                q[0] = sPts[at].x*w; q[1] = sPts[at].y*w; q[2] = sPts[at].z*w; q[3] = w;
+            }
+            bool bSame = true;
+            std::vector<double> A, B;
+            for (int i=0; i<4 && bSame; ++i) {
+                const double f = 0.13+0.23*i, h = 0.79-0.21*i, u = sK[0][0]+(sK[0].GetLast()-sK[0][0])*f, v = sK[1][0]+(sK[1].GetLast()-sK[1][0])*h;
+                SmVector3d d[2][2], e[2][2];
+                if (crSurface.EvaluateSimple(At(u,v),1,1,TRUE,TRUE,TRUE,d[0]) != SM_SUCCESS) return;
+                if (m_bTurned) { const SmVector3d q = d[1][0]; d[1][0] = d[0][1]; d[0][1] = q; }
+                Row(u,A,B); int k = 0; RowAt(A,B,v,k,e[0][0],e[1][0],e[0][1]);
+                const double dSize = 1.0+d[0][0].Length(), t = 1e-9;
+                bSame = (d[0][0]-e[0][0]).Length() < t*dSize && (d[1][0]-e[1][0]).Length() < 100*t*(1.0+d[1][0].Length()) && (d[0][1]-e[0][1]).Length() < 100*t*(1.0+d[0][1].Length());
+            }
+            m_bNet = bSame;
+        }
+    }
+    // the surface at one u, as a curve along v: its points, and how they move with u
+    void Row( double u, std::vector<double> & A, std::vector<double> & B ) const
+    {
+        const size_t n = (m_sKv.size()-m_iPv-1)*4;
+        double N[8], D[8]; const int k = Span(m_sKu,m_iPu,u,0); Basis(m_sKu,m_iPu,k,u,N,D);
+        A.assign(n,0.0); B.assign(n,0.0);
+        for (int i=0; i<=m_iPu; ++i) { const double * q = &m_sNet[(k-m_iPu+i)*n]; const double a = N[i], b = D[i]; for (size_t j=0; j<n; ++j) { A[j] += a*q[j]; B[j] += b*q[j]; } }
+    }
+    void RowAt( const std::vector<double> & A, const std::vector<double> & B, double v, int & rk, SmVector3d & P, SmVector3d & Pu, SmVector3d & Pv ) const
+    {
+        double N[8], D[8]; rk = Span(m_sKv,m_iPv,v,rk); Basis(m_sKv,m_iPv,rk,v,N,D);
+        double p[4] = {0,0,0,0}, a[4] = {0,0,0,0}, b[4] = {0,0,0,0};
+        for (int i=0; i<=m_iPv; ++i) { const double * q = &A[4*(rk-m_iPv+i)], * r = &B[4*(rk-m_iPv+i)]; for (int c=0; c<4; ++c) { p[c] += N[i]*q[c]; a[c] += N[i]*r[c]; b[c] += D[i]*q[c]; } }
+        const double w = 1.0/p[3];
+        P.Set(p[0]*w,p[1]*w,p[2]*w);
+        Pu.Set((a[0]-a[3]*P.x)*w,(a[1]-a[3]*P.y)*w,(a[2]-a[3]*P.z)*w);
+        Pv.Set((b[0]-b[3]*P.x)*w,(b[1]-b[3]*P.y)*w,(b[2]-b[3]*P.z)*w);
+    }
+    // what's summed at one point (SmODEIsoCurveLengthIFEO::Evaluate's terms, for a face with no thickness)
+    void Add( const SmVector3d & crP, const SmVector3d & crU, const SmVector3d & crV, double w, SmTArray<double> & rSum ) const
+    {
+        const SmVector3d n = crU*crV, p = crP-m_crOrigin;
+        const double da = n.Length();
+        rSum[0] += w*da;
+        if (m_crLayout.m_lArea) rSum[m_crLayout.m_lArea-1] += w*da;
+        ULONG i = m_crLayout.m_aMoments[0];
+        if (i) { const double q = w*da; rSum[i-1] += q*p.x; rSum[i] += q*p.y; rSum[i+1] += q*p.z; }
+        i = m_crLayout.m_aMoments[1];
+        if (i) {
+            const double q = w*da, xx = q*p.x*p.x, yy = q*p.y*p.y, zz = q*p.z*p.z;
+            rSum[i-1] += xx; rSum[i] += yy; rSum[i+1] += zz;
+            rSum[i+2] += q*p.y*p.z; rSum[i+3] += q*p.z*p.x; rSum[i+4] += q*p.x*p.y;
+            rSum[i+5] += yy+zz; rSum[i+6] += xx+zz; rSum[i+7] += xx+yy;
+        }
+        const double q = w*p.z*n.z;
+        if (m_crLayout.m_lVolume) rSum[m_crLayout.m_lVolume-1] += q;
+        i = m_crLayout.m_aMoments[4];
+        if (i) { rSum[i-1] += q*p.x; rSum[i] += q*p.y; rSum[i+1] += q*p.z/2.0; }
+        i = m_crLayout.m_aMoments[5];
+        if (i) {
+            const double xx = q*p.x*p.x, yy = q*p.y*p.y, zz = q*p.z*p.z/3.0;
+            rSum[i-1] += xx; rSum[i] += yy; rSum[i+1] += zz;
+            rSum[i+2] += q*p.y*p.z/2.0; rSum[i+3] += q*p.z*p.x/2.0; rSum[i+4] += q*p.x*p.y;
+            rSum[i+5] += yy+zz; rSum[i+6] += xx+zz; rSum[i+7] += xx+yy;
+        }
+    }
+
+    bool Close( const SmTArray<double> & a, const SmTArray<double> & b, double dShare ) const
+    {
+        for (ULONG i=0; i<m_lN; ++i) if (!(smos_Fabs(a[i]-b[i]) <= m_dTol*dShare*m_crScale[i])) return false;
+        return true;
+    }
+    // the sums across the surface at u, from the face's edge to v
+    SmStatus Across( double u, double v, const SmTArray<double> & crBreaks, SmTArray<double> & rSum ) const
+    {
+        static const double x8[] = { 0.1834346424956498, 0.5255324099163290, 0.7966664774136267, 0.9602898564975363 };
+        static const double w8[] = { 0.3626837833783620, 0.3137066458778873, 0.2223810344533745, 0.1012285362903763 };
+        static const double x4[] = { 0.3399810435848563, 0.8611363115940526 };
+        static const double w4[] = { 0.6521451548625461, 0.3478548451374538 };
+        const double *x = m_iPoints == 8 ? x8 : x4, *w = m_iPoints == 8 ? w8 : w4;
+        rSum.SetAll(0.0);
+        std::vector<double> sA, sB; int iSpan = 0;
+        if (m_bNet) Row(u,sA,sB);
+        const double dSign = v < m_dMinV ? -1.0 : 1.0, hi = smos_Max(v,m_dMinV);
+        double a = smos_Min(v,m_dMinV);
+        for (ULONG k=0; a < hi; ) {
+            while (k < crBreaks.GetSize() && crBreaks[k] <= a) ++k;
+            const double b = k < crBreaks.GetSize() && crBreaks[k] < hi ? crBreaks[k] : hi, m = (a+b)/2.0, h = (b-a)/2.0;
+            for (int i=0; i<m_iPoints; ++i) {
+                const double t = m+(i%2 ? x[i/2] : -x[i/2])*h;
+                SmVector3d sPV[2][2];
+                if (m_bNet) RowAt(sA,sB,t,iSpan,sPV[0][0],sPV[1][0],sPV[0][1]);
+                else SER(m_crSurface.EvaluateSimple(At(u,t),1,1,TRUE,TRUE,TRUE,sPV[0]));
+                // (the net's two slopes are along and across, the surface's its own u and v)
+                if (m_bNet && m_bTurned) Add(sPV[0][0],sPV[0][1],sPV[1][0],dSign*w[i/2]*h,rSum);
+                else Add(sPV[0][0],sPV[1][0],sPV[0][1],dSign*w[i/2]*h,rSum);
+            }
+            a = b;
+        }
+        return SM_SUCCESS;
+    }
+    // along the outline from a to b
+    SmStatus Along( const SmCurve & crUV, double a, double b, double dShare, int iDepth, SmTArray<double> & rSum ) const
+    {
+        static const double x[] = { 0.9914553711208126, 0.9491079123427585, 0.8648644233597691, 0.7415311855993945,
+                                    0.5860872354676911, 0.4058451513773972, 0.2077849550078985, 0.0 };
+        static const double w[] = { 0.0229353220105292, 0.0630920926299786, 0.1047900103222502, 0.1406532597155259,
+                                    0.1690047266392679, 0.1903505780647854, 0.2044329400752989, 0.2094821410847278 };
+        static const double g[] = { 0.1294849661688697, 0.2797053914892767, 0.3818300505051189, 0.4179591836734694 };
+        const double m = (a+b)/2.0, h = (b-a)/2.0, dRound = m_bTurned ? 1.0 : -1.0; // (Green: less what's under it u by u, or v by v what's beside it)
+        SmTArray<double> sIn(m_lN,NULL,m_lN), sFine(m_lN,NULL,m_lN), sRough(m_lN,NULL,m_lN);
+        sFine.SetAll(0.0); sRough.SetAll(0.0);
+        // (its steps have to add up to where it goes: not so where the outline's own numbers run out, as on a circle
+        // squeezed into a ten-millionth of a unit round 1000)
+        SmPoint3d sA, sB; SER(crUV.EvaluatePoint(a,sA)); SER(crUV.EvaluatePoint(b,sB));
+        double dGoes = 0.0;
+        for (int i=0; i<15; ++i) {
+            const int k = i < 8 ? i : 14-i;
+            SmPoint3d sPV[2];
+            SER(crUV.Evaluate(m+(i < 8 ? -x[k] : x[k])*h,1,TRUE,sPV));
+            const double dOn = Of(sPV[1]);
+            dGoes += w[k]*h*dOn;
+            if (!(smos_Fabs(dOn) > SM_EFF_ZERO)) continue; // (straight across: nothing under it)
+            SER(Across(Of(sPV[0]),Over(sPV[0]),m_sBreaks,sIn));
+            for (ULONG q=0; q<m_lN; ++q) {
+                const double f = dRound*h*dOn*sIn[q];
+                sFine[q] += w[k]*f;
+                if (k%2) sRough[q] += g[k/2]*f;
+            }
+        }
+        const double xA = Of(sA), xB = Of(sB), dOff = smos_Fabs(dGoes-(xB-xA)), dWide = m_dWide+smos_Fabs(xB-xA);
+        if (iDepth <= 0 && dOff > 1e-5*dWide) return SM_ERR;
+        if (iDepth > 0 && (dOff > 1e-7*dWide || !Close(sFine,sRough,dShare))) {
+            // (halved at the surface's knot nearest the middle while there's one between: what's under each half is smooth then)
+            double dAt = m;
+            if (m_sKnotsU.GetSize() > 2) {
+                SmPoint3d p; const double x0 = xA, x1 = xB;
+                const double e = 1e-9*smos_Fabs(x1-x0), lo = smos_Min(x0,x1)+e, hi = smos_Max(x0,x1)-e, mid = (x0+x1)/2.0;
+                double x = 0.0; bool bIs = false;
+                for (ULONG k=0; k<m_sKnotsU.GetSize(); ++k) { const double t = m_sKnotsU[k]; if (t > lo && t < hi && (!bIs || smos_Fabs(t-mid) < smos_Fabs(x-mid))) { x = t; bIs = true; } }
+                if (bIs) {
+                    double t0 = a, t1 = b;
+                    for (int it=0; it<50 && t1-t0 > 1e-13*(b-a); ++it) { const double t = (t0+t1)/2.0; SER(crUV.EvaluatePoint(t,p)); if ((Of(p) < x) == (x0 < x)) t0 = t; else t1 = t; }
+                    if (t0 > a+1e-9*(b-a) && t1 < b-1e-9*(b-a)) dAt = (t0+t1)/2.0;
+                }
+            }
+            SER(Along(crUV,a,dAt,dShare*0.7,iDepth-1,rSum));
+            return Along(crUV,dAt,b,dShare*0.7,iDepth-1,rSum);
+        }
+        for (ULONG q=0; q<m_lN; ++q) rSum[q] += sFine[q];
+        return SM_SUCCESS;
+    }
+    static void Corners( const SmSurface & crSurface, SmSurfParamType eWay, SmTArray<double> & rKnots, SmTArray<double> & rCorners )
+    {
+        rKnots.ReSet(); rCorners.ReSet();
+        SmTArray<ULONG> sMults;
+        if (!dynamic_cast<const SmBSplineSurface*>(&crSurface) || crSurface.GetKnots(eWay,rKnots,&sMults) != SM_SUCCESS) { rKnots.ReSet(); return; }
+        const ULONG lDegree = crSurface.GetDegree(eWay);
+        for (ULONG i=0; i<rKnots.GetSize(); ++i) if (sMults[i] >= lDegree) rCorners.Add(rKnots[i]);
+    }
+public:
+    wl_GaussSums( const SmSurface & crSurface, const SmPoint3d & crOrigin, const SmPrecisePropertyLayout & crLayout,
+        const SmTArray<double> & crScale, double dTol, const SmExtent2d & crUV, bool bTurned )
+        : m_crSurface(crSurface), m_crOrigin(crOrigin), m_crLayout(crLayout), m_crScale(crScale), m_dTol(dTol),
+          m_dMinV(bTurned ? crUV.GetMin().x : crUV.GetMin().y), m_dWide(bTurned ? crUV.GetMax().y-crUV.GetMin().y : crUV.GetMax().x-crUV.GetMin().x),
+          m_iPoints(8), m_lN(crLayout.m_lNumComponents), m_bTurned(bTurned)
+    {
+        SmTArray<double> sKnots, sCorners;
+        Corners(crSurface,Way(0),m_sKnotsU,m_sCornersU);
+        Corners(crSurface,Way(1),sKnots,sCorners);
+        TakeNet(crSurface);
+        if (sKnots.GetSize() && crSurface.GetDegree(Way(1)) == 1) m_iPoints = 4;
+        // the longest stretches that will do: spans between corners taken so many at a time, at last a span in halves.
+        // Tried at a few places across the face, each against the next finer
+        const double u0 = bTurned ? crUV.GetMin().y : crUV.GetMin().x, du = m_dWide, v0 = m_dMinV, v1 = bTurned ? crUV.GetMax().x : crUV.GetMax().y;
+        const auto lay = [&]( int iStep, SmTArray<double> & rBreaks ) {
+            rBreaks.ReSet();
+            const ULONG lTogether = iStep < 6 ? 64UL >> iStep : 1, lIn = iStep > 6 ? 1UL << (iStep-6) : 1;
+            double dLast = v0; ULONG n = 0, c = 0;
+            const auto to = [&]( double v ) { for (ULONG k=1; k<=lIn; ++k) rBreaks.Add(dLast+(v-dLast)*k/lIn); dLast = v; n = 0; };
+            for (ULONG i=0; i<sKnots.GetSize(); ++i) {
+                while (c < sCorners.GetSize() && sCorners[c] < sKnots[i]) ++c;
+                if (sKnots[i] <= v0 || sKnots[i] >= v1) continue;
+                if (++n >= lTogether || (c < sCorners.GetSize() && sCorners[c] == sKnots[i])) to(sKnots[i]);
+            }
+            to(v1);
+        };
+        SmTArray<double> s1(m_lN,NULL,m_lN), s2(m_lN,NULL,m_lN), sFiner;
+        int iStep = 0;
+        if (sKnots.GetSize() < 4) iStep = 6; // (nothing to take together)
+        lay(iStep,m_sBreaks);
+        // (the scale handed in goes by the part's size; a big face's sums are held to a tenth of the face's own)
+        double dBig = 0.0;
+        for (int i=0; i<4; ++i) if (Across(u0+du*(0.13+0.247*i),v1,m_sBreaks,s1) == SM_SUCCESS) dBig = smos_Max(dBig,smos_Fabs(s1[0]*du));
+        if (m_crScale[0] > 0.0 && dBig*0.1 > m_crScale[0] && dBig < SM_BIG_DOUBLE) m_dTol *= dBig*0.1/m_crScale[0];
+        for (int i=0; i<4 && iStep<11; ++i) {
+            const double u = u0 + du*(0.13+0.247*i);
+            while (iStep < 11) {
+                lay(iStep+1,sFiner);
+                if (sFiner.GetSize() == m_sBreaks.GetSize()) { ++iStep; continue; }
+                if (Across(u,v1,m_sBreaks,s1) != SM_SUCCESS || Across(u,v1,sFiner,s2) != SM_SUCCESS) break;
+                for (ULONG q=0; q<m_lN; ++q) { s1[q] *= du; s2[q] *= du; }
+                if (Close(s1,s2,1.0)) break;
+                m_sBreaks = sFiner; ++iStep;
+            }
+        }
+    }
+    // what every point of the outline costs: the points across
+    ULONG Costs() const { return m_sBreaks.GetSize()*m_iPoints; }
+    // the sums under one curve of the outline
+    SmStatus Under( const SmBSplineCurve & crUV, SmTArray<double> & rSum ) const
+    {
+        rSum.SetAll(0.0);
+        SmExtent1d sIvl = crUV.GetNaturalInterval();
+        SmTArray<double> sKnots; SmTArray<ULONG> sMults;
+        SER(crUV.GetKnots(sKnots,&sMults,&sIvl));
+        // (a curve can turn a corner at a knot as deep as its degree; at the others it runs on smoothly)
+        const ULONG lDegree = crUV.GetDegree();
+        for (ULONG i=0; i+1<sKnots.GetSize(); ) {
+            ULONG j = i+1;
+            while (j+1 < sKnots.GetSize() && j-i < 8 && sMults[j] < lDegree) ++j;
+            // and where it crosses a corner of the surface, there's one in what's under it
+            const double a = sKnots[i], b = sKnots[j];
+            SmTArray<double> sAt; sAt.Add(a);
+            if (m_sCornersU.GetSize()) {
+                const int n = lDegree == 1 ? 1 : 12;
+                SmPoint3d p; SER(crUV.EvaluatePoint(a,p));
+                double t0 = a, x0 = Of(p);
+                for (int k=1; k<=n; ++k) {
+                    const double t1 = k == n ? b : a+(b-a)*k/n;
+                    SER(crUV.EvaluatePoint(t1,p));
+                    const double x1 = Of(p);
+                    const ULONG lFrom = sAt.GetSize();
+                    for (ULONG c=0; c<m_sCornersU.GetSize(); ++c) {
+                        const double x = m_sCornersU[c], e = 1e-12*(1.0+smos_Fabs(x));
+                        if (!((x > x0+e && x < x1-e) || (x < x0-e && x > x1+e))) continue;
+                        double lo = t0, hi = t1;
+                        for (int it=0; it<60 && hi-lo > 1e-14*(1.0+smos_Fabs(lo)); ++it) {
+                            const double tm = lDegree == 1 ? t0+(x-x0)/(x1-x0)*(t1-t0) : (lo+hi)/2.0;
+                            if (lDegree == 1) { lo = hi = tm; break; }
+                            SER(crUV.EvaluatePoint(tm,p));
+                            if ((Of(p) < x) == (x0 < x)) lo = tm; else hi = tm;
+                        }
+                        sAt.Add((lo+hi)/2.0);
+                    }
+                    if (x1 < x0) for (ULONG q=lFrom, r=sAt.GetSize(); q+1<r; ++q,--r) { const double y = sAt[q]; sAt[q] = sAt[r-1]; sAt[r-1] = y; }
+                    t0 = t1; x0 = x1;
+                }
+            }
+            sAt.Add(b);
+            for (ULONG k=0; k+1<sAt.GetSize(); ++k) if (sAt[k+1] > sAt[k]) { SER(Along(crUV,sAt[k],sAt[k+1],1.0,12,rSum)); }
+            i = j;
+        }
+        return SM_SUCCESS;
+    }
+};
+
+/*******************************************************************//**
 PURPOSE: Compute the precise properties of a face using
      numerical integration techniques.
 
@@ -6193,6 +6560,23 @@ SmStatus SmFace::ComputePreciseProperties
         dSign = -1.0;
     }
 
+    std::unique_ptr<wl_GaussSums> pSums; // WASMLib
+    // WASMLib: what's summed starts at the outline's own box, not at the surface's edge. A plane's goes on for a thousand
+    // kilometres, and sums that start out there lose seven of their figures and all sense of what's a small error
+    SmExtent2d sOutline = GetUVDomain();
+    {
+        SmExtent3d sAll; bool bIs = sUVCurves2.GetSize() > 0;
+        for (ULONG c=0; c<sUVCurves2.GetSize() && bIs; ++c) {
+            SmExtent3d sOne;
+            bIs = sUVCurves2[c]->CalculateBoundingBox(sUVCurves2[c]->GetNaturalInterval(),&sOne) == SM_SUCCESS && !sOne.IsInit();
+            if (bIs) { SmExtent3d sBoth; sAll.Union(sOne,sBoth); sAll = sBoth; }
+        }
+        if (bIs) {
+            const SmPoint2d sLo(smos_Max(sAll.GetMin().x,sOutline.GetMin().x),smos_Max(sAll.GetMin().y,sOutline.GetMin().y));
+            const SmPoint2d sHi(smos_Min(sAll.GetMax().x,sOutline.GetMax().x),smos_Min(sAll.GetMax().y,sOutline.GetMax().y));
+            if (sLo.x < sHi.x && sLo.y < sHi.y) sOutline = SmExtent2d(sLo,sHi);
+        }
+    }
     ULONG lEdgeIndex = 0;
     for (ULONG i=0; i<sLoops.GetSize(); i++) {
         for (ULONG k=0; k<sLoops[i]; k++) {
@@ -6222,6 +6606,24 @@ SmBoolean bDebugMe = FALSE;
                 for (ULONG cc=0; cc<3; ++cc) yscale[sLayout.m_aMoments[kk]-1+cc] = dScale;
             }
 
+            SmTArray<double> dY(lNumComponents,NULL,lNumComponents);
+            dY.SetAll(0.0);
+            if (dFaceThickness < SM_EFF_ZERO) {
+                // WASMLib: Gauss's rule (wl_GaussSums above). The two sums a stretch is judged by are the rougher one's
+                // error apart: asked for a part in a thousand, most faces come out right to ten figures
+                // (with no area to hold the error to there's no answer, as before)
+                if (!(dEstimatedArea > 0.0)) { return SM_ERR; }
+                const double dTol = smos_Max(1e-11,smos_Min(1e-3,dDesiredAccuracy)*1e-2);
+                if (!pSums) {
+                    pSums.reset(new wl_GaussSums(*this->GetSurface(),crOriginOfComputation,sLayout,yscale,dTol,sOutline,false));
+                    if (pSums->Costs() > 32) {
+                        std::unique_ptr<wl_GaussSums> pTurned(new wl_GaussSums(*this->GetSurface(),crOriginOfComputation,sLayout,yscale,dTol,sOutline,true));
+                        if (3*pTurned->Costs() < 2*pSums->Costs()) pSums.swap(pTurned);
+                    }
+                }
+                SER(pSums->Under(*pBSC,dY));
+            }
+            else {
             SmODEAreaIFEO sAreaEval(*this->GetSurface(),*pBSC,GetUVDomain().GetMin().y,
                 dDesiredAccuracy/10.0,&yscale,crOriginOfComputation,dFaceThickness,sLayout);
             SmODEIntegrator sODE(sAreaEval);
@@ -6240,9 +6642,7 @@ SmBoolean bDebugMe = FALSE;
             // to finer steps; adaptive control converges to the same value.
             static constexpr double kInitStepDivs[] = { 2.0, 8.0, 64.0, 512.0, 4096.0 };
             static constexpr ULONG kNumInitStepDivs = sizeof(kInitStepDivs)/sizeof(kInitStepDivs[0]);
-            SmTArray<double> dY(lNumComponents,NULL,lNumComponents);
             SmTArray<double> dSpanY(lNumComponents,NULL,lNumComponents);
-            dY.SetAll(0.0);
             for (ULONG iSpan = 0; iSpan + 1 < sKnots.GetSize(); iSpan++)
             {
                 const double dA = sKnots[iSpan];
@@ -6261,6 +6661,8 @@ SmBoolean bDebugMe = FALSE;
                 // numerical failure as a valid zero.
                 SER(rkStat);
                 for (ULONG q = 0; q < lNumComponents; q++) { dY[q] += dSpanY[q]; }
+            }
+
             }
 
             // ODE evaluator indices are one-based; the result array is zero-based.
@@ -7684,6 +8086,15 @@ SmStatus sm_FixUVTrimCurves
   { pVertexuse->ComputeUVPoint( sUVVertex, TRUE ); }
 
   SmPoint3d sUVVertex3d(sUVVertex.x, sUVVertex.y, 0.0) ;
+
+  // WASMLib: beside a pole a hair is any angle at all: the corner's own can be a quarter of a turn from where both curves come
+  // in. Drawn to it, a ball's seam that ended 0.000007 mm from the pole ran askew across the ball, and the ball weighed
+  // 64 mm3 too little. The two are joined between their own ends, then.
+  if (smos_Max(sUVVertex3d.DistanceBetween(sUVCurr), sUVVertex3d.DistanceBetween(sUVPrev)) > dMinDomainSize / 20.0)
+    {
+      sUVVertex3d = sUVCurr + 0.5*(sUVPrev - sUVCurr) ;
+      sUVVertex.Set(sUVVertex3d.x, sUVVertex3d.y) ;
+    }
 
   // project Vertex drop point to 3d through surface
   SmPoint3d  sSurfVertex, sSurfVertexNormal ;
@@ -11999,6 +12410,18 @@ SmStatus SmFace::GlobalLineIntersect
       rSolutions.RemoveAt( jj );
       if ( ii <= 0 )
         { break; }
+    }
+
+  // WASMLib: a ray starts at its point: hits behind it aren't its own (the surface was asked about the whole line)
+  if(bFireRay)
+    {
+      const double dBehind = -SM_EFF_ZERO * (1.0 + crLinePoint.GetMaxDimension()) ;
+      for(ii=rSolutions.GetSize(); ii>0; ii--)
+        {
+          const SmSolution & rSol = rSolutions[ii-1] ;
+          const double dLast = rSol.m_eSolutionType == SM_ST_RANGE_OF_VALUES ? smos_Max(rSol.m_vStart[0], rSol.m_vEnd[0]) : rSol.m_vStart[0] ;
+          if(dLast < dBehind) { rSolutions.RemoveAt(ii-1) ; }
+        }
     }
 
   // Now, if indicated, return only the first valid solution if more than one.  [B568]

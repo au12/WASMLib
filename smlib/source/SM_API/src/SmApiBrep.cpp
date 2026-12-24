@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************
 FILE NAME: SmApiBrep.cpp
@@ -28,6 +30,13 @@ PURPOSE:
 #include <SmOffsetExecutive.h>
 #include <SmStitch.h>
 #include <SmTol.h>
+#include <SmLoop.h>
+#include <SmTopologySolver.h>
+
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+#include <vector>
 
 #if SM_DEBUG_CODE
 static const SmVector3d s_kBlack(0, 0, 0);
@@ -200,6 +209,393 @@ static SmApiStatus SmApiValidateBooleanOperands
 }
 
 /*******************************************************************//**
+PURPOSE --- WASMLib: one side of a skin, for wl_SettleRegions
+***********************************************************************/
+struct wl_Side { SmShell* s; std::vector<size_t> mates; double volume = 0; std::vector<std::pair<double, SmPoint3d>> on; std::vector<SmPoint3d> tri; SmRegion* into = NULL; };
+
+/*******************************************************************//**
+PURPOSE --- WASMLib: do the labels hold as they are? (wl_SettleRegions)
+
+USAGE NOTES --- Straight lines are run right through the part, askew to what parts are built along, at least one through
+every skin. From one hit to the next along a line is one space, and before the first and after the last is the outside. So the
+sides of skins that look into one space are linked; when each lot of linked sides has a label of its own, the labels are what
+they should be, whatever the skins' shapes. Only clean hits count (a face, and not at a glance): a line that has another kind
+is given up for one somewhere else. FALSE where that settles nothing, or says they're wrong. It takes a few milliseconds;
+the mesh that wl_SettleRegions falls back on took as long as the boolean, on every cut in a part with a loose pin in it.
+***********************************************************************/
+static bool wl_LabelsHold( SmBrep* pBrep, std::vector<wl_Side>& side, const std::unordered_map<const SmShell*, size_t>& at, SmRegion* pOut, const SmExtent3d& sAll )
+{
+    const size_t n = side.size();
+    std::vector<size_t> up( n + 1 );   // (the last: the outside)
+    for( size_t i = 0; i <= n; i++ ) up[i] = i;
+    const auto root = [&]( size_t i ) { while( up[i] != i ) i = up[i] = up[up[i]]; return i; };
+    const auto space = [&]( size_t i ) { return i == n ? pOut : side[i].s->GetRegion(); };
+
+    // each skin's faces, the widest first (a skin: the faces between two sides. A side can have more than one across from it:
+    // the outside of two solids that touch along a line is all one)
+    std::vector<std::pair<size_t, size_t>> skins;
+    std::unordered_map<size_t, size_t> which;
+    const auto skinOf = [&]( size_t a, size_t b ) { const auto w = which.emplace( std::min( a, b ) * n + std::max( a, b ), skins.size() ); if( w.second ) skins.push_back( { std::min( a, b ), std::max( a, b ) } ); return w.first->second; };
+    std::vector<std::vector<std::pair<double, SmFace*>>> faces;
+    SmTArray<SmFace*> sFaces;
+    pBrep->GetFaces( sFaces );
+    for( ULONG k = 0; k < sFaces.GetSize(); k++ )
+    {
+        const SmFaceuse* pUp = sFaces[k]->GetUpwardFaceuse();
+        if( pUp == NULL || pUp->GetMate() == NULL ) return false;
+        const auto a = at.find( pUp->GetShell() ), b = at.find( pUp->GetMate()->GetShell() );
+        if( a == at.end() || b == at.end() || a->second == b->second ) return false;
+        SmTArray<SmVertex*> sV;
+        sFaces[k]->GetVertices( sV );
+        double dWide = 0;
+        for( ULONG v = 1; v < sV.GetSize(); v++ ) dWide = std::max( dWide, ( sV[v]->GetPoint() - sV[0]->GetPoint() ).Length() );
+        const size_t skin = skinOf( a->second, b->second );
+        if( skin >= faces.size() ) faces.resize( skin + 1 );
+        faces[skin].push_back( { dWide, sFaces[k] } );
+    }
+    for( auto& f : faces ) std::stable_sort( f.begin(), f.end(), []( const std::pair<double, SmFace*>& x, const std::pair<double, SmFace*>& y ) { return x.first > y.first; } );
+
+    static const double adWay[7][3] = { { 0.2143, -0.8317, 0.5123 }, { -0.6113, 0.7207, 0.3271 }, { 0.5377, 0.2831, 0.7945 }, { 0.7411, -0.3307, -0.5843 }, { -0.3779, -0.5511, -0.7439 }, { 0.8923, 0.3947, 0.2191 }, { -0.1597, 0.4673, -0.8695 } };
+    const double dAcross = ( sAll.GetMax() - sAll.GetMin() ).Length(), dOn = 1e-7 * ( 1.0 + dAcross );
+    std::vector<char> bCrossed( skins.size(), 0 );
+    const SmTemporaryChangeValue<SmBoolean> sChange( pBrep->m_bEditingEnabled, FALSE );
+
+    // a line through a point on the skin's face: what it links, if every hit along it is clean and the skin is among them
+    const auto line = [&]( size_t skin, int iTry ) -> int   // 1: linked, 0: no good, -1: the labels are wrong
+    {
+        SmFace* pFace = faces[skin][size_t( iTry ) % faces[skin].size()].second;
+        SmTArray<SmLoop*> sLoops;
+        pFace->GetLoops( sLoops );
+        if( sLoops.GetSize() == 0 ) return 0;
+        SmTArray<SmEdgeuse*> sEUs;
+        sLoops[0]->GetEdgeuses( sEUs );
+        if( sEUs.GetSize() == 0 ) return 0;
+        SmEdgeuse* pEU = sEUs[ULONG( ( iTry * 3 ) % int( sEUs.GetSize() ) )];
+        const SmEdge* pE = pEU->GetEdge();
+        if( pE == NULL || pE->GetCurve() == NULL ) return 0;
+        const SmExtent1d sIvl = pE->GetInterval();
+        SmPoint3d a, b, q;
+        SmVector3d sIn, sNormal;
+        if( pE->GetCurve()->EvaluatePoint( sIvl.GetMin(), a ) != SM_SUCCESS || pE->GetCurve()->EvaluatePoint( sIvl.Evaluate( 0.5 ), b ) != SM_SUCCESS ) return 0;
+        if( pEU->EvaluateBinormal( sIvl.Evaluate( 0.43 + 0.03 * iTry ), FALSE, q, sIn, NULL, &sNormal ) != SM_SUCCESS ) return 0;
+        q = q + ( 0.11 * ( b - a ).Length() ) * sIn;
+        SmVector3d sWay;
+        for( int k = 0; k < 7; k++ ) { const double* w = adWay[( iTry + k ) % 7]; sWay = SmVector3d( w[0], w[1], w[2] ); sWay.Unitize(); if( std::fabs( sWay.Dot( sNormal ) ) > 0.3 ) break; }
+        SmPoint3d p = q - ( 1.1 * dAcross ) * sWay;
+        std::vector<std::pair<size_t, size_t>> links;
+        std::vector<size_t> through;
+        size_t before = n;
+        bool bEnded = false;
+        for( int lHits = 0; lHits < 200 && !bEnded; lHits++ )
+        {
+            SmSolution sData[8];
+            SmSolutionArray sHits( 8, sData );
+            if( SmTopologySolver::BrepPointSolve( pBrep, p, SM_SO_RAYFIRE, SM_SR_ALL, SM_EFF_ZERO, SM_BIG_DOUBLE, &sWay, sHits ) != SM_SUCCESS ) return 0;
+            const SmSolution* pNext = NULL;
+            for( ULONG h = 0; h < sHits.GetSize(); h++ ) if( sHits[h].m_vStart.m_dSolutionValue > 0 && ( pNext == NULL || sHits[h].m_vStart.m_dSolutionValue < pNext->m_vStart.m_dSolutionValue ) ) pNext = &sHits[h];
+            if( pNext == NULL ) { links.push_back( { before, n } ); bEnded = true; break; }
+            const SmObject* pHit = pNext->m_apObjects[0];
+            if( pHit == NULL || !pHit->IsKindOf( SmFace_TYPE ) ) return 0;
+            // (an edge or a corner in the same place says it's no clean hit)
+            for( ULONG h = 0; h < sHits.GetSize(); h++ ) if( std::fabs( sHits[h].m_vStart.m_dSolutionValue - pNext->m_vStart.m_dSolutionValue ) < 100 * dOn && ( sHits[h].m_apObjects[0] == NULL || !sHits[h].m_apObjects[0]->IsKindOf( SmFace_TYPE ) ) ) return 0;
+            const SmFace* pF = static_cast<const SmFace*>( pHit );
+            SmVector3d sN;
+            if( pF->GetSurface()->EvaluateNormal( SmPoint2d( pNext->m_vStart[0], pNext->m_vStart[1] ), TRUE, TRUE, sN ) != SM_SUCCESS ) return 0;
+            const double dInto = sN.Dot( sWay );
+            if( std::fabs( dInto ) < 0.05 * sN.Length() ) return 0;
+            const SmFaceuse* pUp = pF->GetUpwardFaceuse();
+            const size_t above = at.at( pUp->GetShell() ), below = at.at( pUp->GetMate()->GetShell() );
+            links.push_back( { before, dInto < 0 ? above : below } );
+            before = dInto < 0 ? below : above;
+            through.push_back( skinOf( above, below ) );
+            p = p + ( pNext->m_vStart.m_dSolutionValue + 10 * dOn ) * sWay;
+        }
+        if( !bEnded || std::find( through.begin(), through.end(), skin ) == through.end() ) return 0;
+        for( const auto& l : links )
+        {
+            if( space( l.first ) != space( l.second ) ) return -1;
+            up[root( l.first )] = root( l.second );
+        }
+        for( size_t k : through ) bCrossed[k] = 1;
+        return 1;
+    };
+    for( size_t i = 0; i < skins.size(); i++ )
+        for( int iTry = 0; iTry < 12 && !bCrossed[i]; iTry++ ) if( line( i, iTry ) < 0 ) return false;
+    // (two lots with one label: linked by a line that hasn't been run yet, or one label too few)
+    const auto settled = [&]( size_t& odd )
+    {
+        std::unordered_map<const SmRegion*, size_t> whose;
+        whose[pOut] = root( n );
+        for( size_t i = 0; i < n; i++ ) { const auto w = whose.emplace( space( i ), root( i ) ); if( !w.second && w.first->second != root( i ) ) { odd = i; return false; } }
+        return true;
+    };
+    for( size_t i = 0; i < skins.size(); i++ ) if( !bCrossed[i] ) return false;
+    for( int iMore = 0, odd_ = 0; ; iMore++ )
+    {
+        size_t odd = size_t( odd_ );
+        if( settled( odd ) ) break;
+        if( iMore == 24 ) return false;
+        size_t skin = 0;
+        for( size_t i = 0; i < skins.size(); i++ ) if( skins[i].first == odd || skins[i].second == odd ) skin = i;
+        if( line( skin, 1 + iMore ) < 0 ) return false;
+    }
+    // from the outside in: crossing a skin goes from empty to solid or back, and what a space is first come into by is its
+    // outer wall, which goes first in its list
+    std::unordered_map<const SmRegion*, int> kind;
+    kind[pOut] = 0;
+    std::vector<SmRegion*> todo( 1, pOut );
+    std::vector<std::pair<SmRegion*, SmShell*>> walls;
+    for( size_t k = 0; k < todo.size(); k++ ) for( size_t i = 0; i < 2 * skins.size(); i++ )
+    {
+        const size_t from = i % 2 ? skins[i / 2].second : skins[i / 2].first, to = i % 2 ? skins[i / 2].first : skins[i / 2].second;
+        if( space( from ) != todo[k] ) continue;
+        SmRegion* pIn = space( to );
+        const int iIs = 1 - kind[todo[k]];
+        const auto w = kind.emplace( pIn, iIs );
+        if( !w.second ) { if( w.first->second != iIs ) return false; continue; }
+        todo.push_back( pIn );
+        walls.push_back( { pIn, side[to].s } );
+    }
+    SmTArray<SmRegion*> sRegions;
+    pBrep->GetRegions( sRegions );
+    if( kind.size() != sRegions.GetSize() ) return false;
+    for( const auto& w : walls ) if( w.first->GetSize() > 1 ) w.first->SetList( w.second );
+    for( ULONG i = 0; i < sRegions.GetSize(); i++ ) { const SmBoolean bVoid = kind[sRegions[i]] == 0 ? TRUE : FALSE; if( sRegions[i]->IsVoid() != bVoid ) sRegions[i]->SetIsVoid( bVoid ); }
+    return true;
+}
+
+/*******************************************************************//**
+PURPOSE --- WASMLib: after a boolean, work out afresh which side of every skin is solid and which is empty.
+
+USAGE NOTES --- SmMerge labels regions as it adds and deletes faces, by heuristics and a ray fired from one point of
+each skin left over. With a sealed void in the part that could go wrong with every face right: filling a void with a
+block that fits it left the whole part marked as a void (a volume of 0), and a cut beside one could hand the void's skin
+to the outside, so that the void counted as solid from then on.
+
+In what a boolean of solids makes there is nothing to guess. Every shell (one side of a skin) looks into one space. If it
+faces inwards, it's the outer wall of that space, and every space but the outside has exactly one; if it faces outwards,
+it belongs to the smallest space whose outer wall goes round it, or to the outside. Crossing a face goes from solid to
+empty or back, so starting from the outside, which is empty, the rest follows. That holds for skins inside skins, beside
+one another, and touching along a line. One skin (nearly every part) or skins side by side need only a look at the
+labels, and for most others a few lines through the part show that they're right (wl_LabelsHold); the rest is worked out
+from a coarse mesh, by how far round a point of one shell another goes (its solid angle, which can't graze an edge as a
+ray does).
+
+Parts that aren't solids (a wire, a sheet, a face with solid on both sides) are left as they are.
+***********************************************************************/
+void wl_SettleRegions( SmBrep* pBrep, bool bLook )
+{
+    if( pBrep == NULL ) return;
+    SmTArray<SmShell*> sShells;
+    pBrep->GetShells( sShells );
+    const size_t n = sShells.GetSize();
+    SmRegion* pOut = pBrep->GetInfiniteRegion();
+    if( n < 2 || pOut == NULL ) return;
+    SmTArray<SmRegion*> sRegions;
+    pBrep->GetRegions( sRegions );
+    const size_t r = sRegions.GetSize();
+
+    using Side = wl_Side;
+    std::vector<Side> side( n );
+    std::unordered_map<const SmShell*, size_t> at;
+    for( size_t i = 0; i < n; i++ )
+    {
+        side[i].s = sShells[ULONG( i )];
+        if( !side[i].s->IsFaceuseShell() ) return;
+        at[side[i].s] = i;
+    }
+    bool bPairs = true;
+    for( size_t i = 0; i < n; i++ )
+    {
+        SmTArray<SmShell*> sMates;
+        if( side[i].s->GetMatedShells( sMates ) != SM_SUCCESS || sMates.GetSize() == 0 ) return;
+        for( ULONG j = 0; j < sMates.GetSize(); j++ )
+        {
+            const auto it = at.find( sMates[j] );
+            if( it == at.end() || it->second == i ) return;
+            side[i].mates.push_back( it->second );
+        }
+        bPairs = bPairs && side[i].mates.size() == 1;
+    }
+    auto label = [&]( SmRegion* pR, bool bVoid ) { if( ( pR->IsVoid() == TRUE ) != bVoid ) pR->SetIsVoid( bVoid ? TRUE : FALSE ); };
+
+    // the usual: one skin, or skins none of which can be inside another, each with the outside on one side of it and a
+    // space of its own on the other
+    // (unless asked to look: a profile turned exactly half way round now and then comes with the outside on the wrong side)
+    if( !bLook && bPairs && r == n / 2 + 1 )
+    {
+        bool bUsual = true;
+        for( size_t i = 0; i < n && bUsual; i++ )
+        {
+            SmRegion *a = side[i].s->GetRegion(), *b = side[side[i].mates[0]].s->GetRegion();
+            bUsual = ( a == pOut ) != ( b == pOut ) && ( a == pOut ? b : a )->GetSize() == 1;
+        }
+        if( bUsual && n > 2 )
+        {
+            // (a corner of each outside the other's box says so; the boxes needn't be tight, which took longer to work out
+            // than the boolean)
+            std::vector<SmExtent3d> sLoose( n );
+            std::vector<std::vector<SmPoint3d>> sCorners( n );
+            SmTArray<SmFace*> sFaces;
+            pBrep->GetFaces( sFaces );
+            for( ULONG k = 0; k < sFaces.GetSize(); k++ )
+            {
+                const SmFaceuse* pUp = sFaces[k]->GetUpwardFaceuse();
+                if( pUp == NULL || pUp->GetMate() == NULL ) return;
+                SmTArray<SmVertex*> sV;
+                sFaces[k]->GetVertices( sV );
+                for( const SmShell* pS : { pUp->GetShell(), pUp->GetMate()->GetShell() } )
+                {
+                    const auto it = at.find( pS );
+                    if( it == at.end() ) return;
+                    for( ULONG v = 0; v < sV.GetSize(); v++ ) sCorners[it->second].push_back( sV[v]->GetPoint() );
+                }
+            }
+            for( size_t i = 0; i < n; i++ ) if( side[i].s->CalculateBoundingBox( sLoose[i], FALSE ) != SM_SUCCESS ) return;
+            for( size_t i = 0; i < n && bUsual; i++ ) for( size_t j = 0; j < n && bUsual; j++ )
+            {
+                if( i == j || side[i].mates[0] == j ) continue;
+                const SmPoint3d l0 = sLoose[j].GetMin(), l1 = sLoose[j].GetMax();
+                const double f = 1e-5 + 1e-8 * ( l1 - l0 ).Length();
+                bool bOutside = false;
+                for( size_t k = 0; k < sCorners[i].size() && !bOutside; k++ )
+                {
+                    const SmPoint3d& p = sCorners[i][k];
+                    bOutside = p.x < l0.x - f || p.y < l0.y - f || p.z < l0.z - f || p.x > l1.x + f || p.y > l1.y + f || p.z > l1.z + f;
+                }
+                bUsual = bOutside;
+            }
+        }
+        if( bUsual )
+        {
+            for( ULONG i = 0; i < sRegions.GetSize(); i++ ) label( sRegions[i], sRegions[i] == pOut );
+            return;
+        }
+    }
+
+    // (a box round it all, no tighter than need be: round each face's surface)
+    SmExtent3d sAll;
+    for( size_t i = 0; i < n; i++ )
+    {
+        SmExtent3d sOne;
+        if( side[i].s->CalculateBoundingBox( sOne, FALSE ) != SM_SUCCESS ) return;
+        sAll.AddPoint3d( sOne.GetMin() );
+        sAll.AddPoint3d( sOne.GetMax() );
+    }
+    if( wl_LabelsHold( pBrep, side, at, pOut, sAll ) ) return;
+
+    // a coarse mesh, its triangles sorted by shell and turned to face into the shell's space
+    SmTessellationParams sParams;
+    sParams.dChordHeightTol = 0.002 * sAll.GetSize().Length();
+    sParams.dCurveAngleTolDeg = sParams.dSurfaceAngleTolDeg = 20.0;
+    SmPolyBrep* pPoly = NULL;
+    SmTArray<SmTessellationFailure> sFails;
+    if( SmApiTessellate( pBrep, pPoly, sParams, TRUE, &sFails, NULL ) != SM_SUCCESS || pPoly == NULL ) return;
+    SmObjDelete sClean( pPoly );
+    SmTArray<SmPolyFace*> sPolys;
+    pPoly->GetPolyFaces( sPolys );
+    SmTArray<SmPolyEdge*> sLoop;
+    for( ULONG i = 0; i < sPolys.GetSize(); i++ )
+    {
+        const SmTopology* pTopo = sPolys[i]->GetOriginalFace();
+        const SmFace* pF = pTopo != NULL && pTopo->IsKindOf( SmFace_TYPE ) ? static_cast<const SmFace*>( pTopo ) : NULL;
+        const SmFaceuse* pUp = pF ? pF->GetUpwardFaceuse() : NULL;
+        SmPolyLoop* pPL = sPolys[i]->GetOuterPolyLoop();
+        if( pUp == NULL || pUp->GetMate() == NULL || pPL == NULL ) continue;
+        const auto up = at.find( pUp->GetShell() ), down = at.find( pUp->GetMate()->GetShell() );
+        if( up == at.end() || down == at.end() ) return;
+        // (the tessellator turns a face's polygons round where its surface's normal points into the material)
+        const SmRegion* pR = pUp->GetShell()->GetRegion();
+        const bool bTurned = pR != pOut && !pR->IsVoid();
+        sLoop.RemoveAll();
+        pPL->GetPolyEdges( sLoop );
+        for( ULONG j = 1; j + 1 < sLoop.GetSize(); j++ )
+        {
+            const SmPoint3d a = sLoop[0]->GetStartPolyVertex()->GetPoint(), b = sLoop[bTurned ? j + 1 : j]->GetStartPolyVertex()->GetPoint(), c = sLoop[bTurned ? j : j + 1]->GetStartPolyVertex()->GetPoint();
+            const SmVector3d u = b - a, v = c - a;
+            const SmVector3d w( u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x );
+            const double d = ( a.x * w.x + a.y * w.y + a.z * w.z ) / 6.0;
+            const std::pair<double, SmPoint3d> mid( w.Length(), SmPoint3d( ( a.x + b.x + c.x ) / 3, ( a.y + b.y + c.y ) / 3, ( a.z + b.z + c.z ) / 3 ) );
+            // (the surface's normal looks into the space above the face)
+            Side &A = side[up->second], &B = side[down->second];
+            A.volume += d; A.tri.push_back( a ); A.tri.push_back( b ); A.tri.push_back( c ); A.on.push_back( mid );
+            B.volume -= d; B.tri.push_back( a ); B.tri.push_back( c ); B.tri.push_back( b ); B.on.push_back( mid );
+        }
+    }
+    size_t lWalls = 0;
+    for( Side& k : side )
+    {
+        if( k.on.empty() || k.volume == 0 ) return;
+        const size_t m = k.on.size() < 9 ? k.on.size() : 9;
+        std::partial_sort( k.on.begin(), k.on.begin() + m, k.on.end(), []( const std::pair<double, SmPoint3d>& x, const std::pair<double, SmPoint3d>& y ) { return x.first > y.first; } );
+        k.on.resize( m );
+        if( k.volume < 0 ) lWalls++;
+    }
+    if( r != lWalls + 1 ) return;
+
+    // a space for each outer wall: the one it has, if no other wall has it already, else one going spare
+    std::unordered_map<const SmRegion*, int> taken;
+    taken[pOut] = 1;
+    for( Side& k : side ) if( k.volume < 0 ) { SmRegion* p = k.s->GetRegion(); if( !taken[p]++ ) k.into = p; }
+    std::vector<SmRegion*> spare;
+    for( ULONG i = 0; i < sRegions.GetSize(); i++ ) if( !taken[sRegions[i]] ) spare.push_back( sRegions[i] );
+    for( Side& k : side ) if( k.volume < 0 && k.into == NULL ) { if( spare.empty() ) return; k.into = spare.back(); spare.pop_back(); }
+    // everything else: the smallest space round it
+    for( size_t i = 0; i < n; i++ )
+    {
+        Side& k = side[i];
+        if( k.volume < 0 ) continue;
+        double dBest = 0;
+        k.into = pOut;
+        for( size_t j = 0; j < n; j++ )
+        {
+            const Side& w = side[j];
+            if( w.volume > 0 || std::find( k.mates.begin(), k.mates.end(), j ) != k.mates.end() || ( k.into != pOut && -w.volume >= dBest ) ) continue;
+            int iInside = -1;
+            for( const auto& o : k.on )
+            {
+                const SmPoint3d& p = o.second;
+                double dTurns = 0;
+                for( size_t t = 0; t + 2 < w.tri.size(); t += 3 )
+                {
+                    const SmVector3d a = w.tri[t] - p, b = w.tri[t + 1] - p, c = w.tri[t + 2] - p;
+                    const double la = a.Length(), lb = b.Length(), lc = c.Length();
+                    const double det = a.x * ( b.y * c.z - b.z * c.y ) - a.y * ( b.x * c.z - b.z * c.x ) + a.z * ( b.x * c.y - b.y * c.x );
+                    dTurns += 2.0 * std::atan2( det, la * lb * lc + ( a.x * b.x + a.y * b.y + a.z * b.z ) * lc + ( b.x * c.x + b.y * c.y + b.z * c.z ) * la + ( c.x * a.x + c.y * a.y + c.z * a.z ) * lb );
+                }
+                dTurns = std::fabs( dTurns ) / ( 4.0 * SM_PI );
+                if( dTurns < 0.1 ) { iInside = 0; break; }
+                if( dTurns > 0.9 ) { iInside = 1; break; }
+            }
+            if( iInside < 0 ) return;
+            if( iInside ) { k.into = w.into; dBest = -w.volume; }
+        }
+    }
+    // solid or empty, from the outside in: the two sides of a face differ (or it isn't this kind of part)
+    std::unordered_map<const SmRegion*, int> kind;
+    kind[pOut] = 0;
+    for( size_t lPass = 0; lPass <= r; lPass++ ) for( const Side& k : side ) for( size_t j : k.mates )
+    {
+        const auto a = kind.find( k.into ), b = kind.find( side[j].into );
+        if( a != kind.end() && b != kind.end() ) { if( a->second == b->second ) return; }
+        else if( a != kind.end() ) kind[side[j].into] = 1 - a->second;
+    }
+    if( kind.size() != r ) return;
+    for( Side& k : side )
+    {
+        if( k.s->GetRegion() == k.into ) continue;
+        k.s->GetRegion()->Remove( k.s );
+        k.into->PostInsert( k.s );
+    }
+    // (a space's outer wall comes first in its list)
+    for( Side& k : side ) if( k.volume < 0 ) k.into->SetList( k.s );
+    for( ULONG i = 0; i < sRegions.GetSize(); i++ ) label( sRegions[i], kind[sRegions[i]] == 0 );
+}
+
+void wl_OnlyUnderTheFace( SmBrep* pBrep, ULONG lLeast ); // (SmMerge.cpp)
+void wl_SettleRegions( SmBrep* pBrep ) { wl_SettleRegions( pBrep, false ); wl_OnlyUnderTheFace( pBrep, 256 ); }
+
+/*******************************************************************//**
 PURPOSE --- Boolean two objects.  
 
 USAGE NOTES --- 
@@ -231,6 +627,7 @@ SmApiStatus SmApiBoolean
   if(pBrep1->IsManifoldSolid() && pBrep2->IsManifoldSolid())
   {
     SER( sMerge.ManifoldBoolean( operation, rpResult ) );
+    wl_SettleRegions( rpResult );   // WASMLib
   }
   else
   {
@@ -285,10 +682,12 @@ SmApiStatus SmApiBooleanUnion
   if(pBrep1->IsManifoldSolid() && pBrep2->IsManifoldSolid())
   {
     SER( sMerge.ManifoldBoolean( SM_BO_UNION, rpResult ) );
+    wl_SettleRegions( rpResult );   // WASMLib
   }
   else
   {
     SER( sMerge.NonManifoldBoolean( SM_BO_UNION, rpResult ) );
+    wl_SettleRegions( rpResult );   // WASMLib
   }
 
 
@@ -339,10 +738,12 @@ SmApiStatus SmApiBooleanDifference
   if(pBrep1->IsManifoldSolid() && pBrep2->IsManifoldSolid())
   {
     SER( sMerge.ManifoldBoolean( SM_BO_DIFFERENCE, rpResult ) );
+    wl_SettleRegions( rpResult );   // WASMLib
   }
   else
   {
     SER( sMerge.NonManifoldBoolean( SM_BO_DIFFERENCE, rpResult ) );
+    wl_SettleRegions( rpResult );   // WASMLib
   }
 
 
@@ -393,10 +794,12 @@ SmApiStatus SmApiBooleanIntersection
   if(pBrep1->IsManifoldSolid() && pBrep2->IsManifoldSolid())
   {
     SER( sMerge.ManifoldBoolean( SM_BO_INTERSECTION, rpResult ) );
+    wl_SettleRegions( rpResult );   // WASMLib
   }
   else
   {
     SER( sMerge.NonManifoldBoolean( SM_BO_INTERSECTION, rpResult ) );
+    wl_SettleRegions( rpResult );   // WASMLib
   }
 
 
@@ -451,6 +854,7 @@ SmApiStatus SmApiBooleanWithCurves
   if(pBrep1->IsManifoldSolid() && pBrep2->IsManifoldSolid())
   {
     SER( sMerge.ManifoldBoolean( operation, rpResult ) );
+    wl_SettleRegions( rpResult );   // WASMLib
   }
   else
   {
@@ -1933,6 +2337,7 @@ SmApiStatus SmApiBooleanWithOptions
     if( pBrep1->IsManifoldSolid() && pBrep2->IsManifoldSolid() )
     {
         SER( sMerge.ManifoldBoolean( eOperation, rpResult ) );
+    wl_SettleRegions( rpResult );   // WASMLib
     }
     else
     {

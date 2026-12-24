@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmVertex.cpp
@@ -698,6 +700,21 @@ SmStatus SmVertex::GetShellInRegion
 
 } // end SmVertex::GetShellInRegion
 
+// WASMLib: do two curves run round the same circle: arcs with the same middle, radius and axis?
+static SmBoolean wl_SameCircle(const SmCurve * pA, const SmCurve * pB, double dTol)
+{
+  if(pA == NULL || pB == NULL) { return FALSE ; }
+  SmAxis2Placement sA, sB ;
+  double dRA, dRB, dFrom, dTo ;
+  // (IsArc samples the curve: a spline a hair off a circle isn't one)
+  const double dArcTol = dTol / 100.0 ;
+  if(!pA->IsArc(9, dArcTol, sA, dRA, dFrom, dTo) || !pB->IsArc(9, dArcTol, sB, dRB, dFrom, dTo)) { return FALSE ; }
+  if(smos_Fabs(dRA - dRB) > dTol || !sA.GetOrigin().CloserThan(dTol, sB.GetOrigin())) { return FALSE ; }
+  // a tilt that moves the rim less than the tolerance
+  const SmVector3d sCross = sA.GetZAxis() * sB.GetZAxis() ;
+  return sCross.Length() * dRA <= dTol ? TRUE : FALSE ;
+}
+
 /*******************************************************************//**
 PURPOSE: Determine if a vertex is a topological vertex.
 
@@ -736,6 +753,17 @@ SmBoolean SmVertex::IsTopologicalVertex() const
   if(IsOnPole())
     { return(FALSE) ; }
 
+  // WASMLib: nor one a face is touched at (a LoopVertex) or a point of a shell: the notes above have always said so, but
+  // it wasn't looked for. Where a cone's rim touched a flat side, the point it touched at was taken off the rim, the side
+  // was left with the rim's other vertex in its place, millimetres off the side, and was meshed out to there and back.
+  SM_PTR_ARRAY(sVUs, SmVertexuse, 64) ;
+  GetVertexuses( sVUs );
+  for(ULONG lvu=0; lvu<sVUs.GetSize(); lvu++)
+    {
+      if(!sVUs[lvu]->IsEdgeVertexuse())
+        { return FALSE ; }
+    }
+
   // No, this now works for Wire edges as well.
   // // skip vertices not connected to just two manifold edges
   // if( sVUs.GetSize() != 4 )
@@ -746,6 +774,12 @@ SmBoolean SmVertex::IsTopologicalVertex() const
   SmVector3d sTanVec1, sTanVec2;
   SmBoolean  bIsLine1 = pCurve1 && pCurve1->IsLine(5,pEdge1->GetTolerance()/1000.0,sLinePnt,sTanVec1) ;
   SmBoolean  bIsLine2 = pCurve2 && pCurve2->IsLine(5,pEdge2->GetTolerance()/1000.0,sLinePnt,sTanVec2) ;
+
+  // WASMLib: two arcs of one circle are one curve, whatever their parameters are: the arcs a rim was cut into are
+  // joined one vertex at a time, and the first join gives the edge a curve with parameters of its own (0 to 1), so the
+  // test below kept every vertex after the first
+  if(pCurve1 != pCurve2 && !bIsLine1 && !bIsLine2 && wl_SameCircle(pCurve1, pCurve2, smos_Max(pEdge1->GetTolerance(), pEdge2->GetTolerance())))
+    { return TRUE ; }
 
   // when either curve is not a line - Curve params must be the same
   if(!bIsLine1 || !bIsLine2)

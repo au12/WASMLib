@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmPrimitiveCreation.cpp
@@ -1905,7 +1907,7 @@ SmBoolean bDebugMe = FALSE ;
           // split input curves at c1 discontinuities
           ((SmBSplineCurve *)cr3DCurves[ii])->SubdivideAtDiscontinuity
                                               (*pContext,  // in : context for new object construction
-                                               SM_CT_C1,   // in : curve is split at internal continuities <= to this value
+                                               SM_CT_G1,   // in : curve is split at internal continuities <= to this value (WASMLib: was SM_CT_C1, which split them where they are C1 as well)
                                                c3DBSPLC1); // out: newly copied curves - may be 1 curve copy when no internal discontinuities
 
           // when curve was split
@@ -2783,7 +2785,8 @@ if(bDebugMe)
           if ( pFace == NULL || eStat != SM_SUCCESS )
             {
               // Input curve must be consumed.
-              delete pCrvToRevolve; 
+              // WASMLib: but by the surface, if there is one: it owns the curve from then on, face or no face
+              if ( pRevSrf == NULL ) { delete pCrvToRevolve; }
               pCrvToRevolve = NULL; 
               r3DCurves[ii] = NULL; // Don't let the caller use it.
             }
@@ -2898,7 +2901,7 @@ SmBoolean bDebugMe = FALSE ;
         {
           ((SmBSplineCurve *)r3DCurves[i])->SubdivideAtDiscontinuity
                                              (*pContext,   // in : context for new object construction
-                                              SM_CT_C1,    // in : curve is split at internal continuities <= to this value
+                                              SM_CT_G1,    // in : curve is split at internal continuities <= to this value (WASMLib: was SM_CT_C1, which split them where they are C1 as well)
                                               c3DBSPLC1);  // out: newly copied curves - may be 1 curve copy when no internal discontinuities
           if (c3DBSPLC1.GetSize() > 1) 
             {
@@ -4983,7 +4986,7 @@ SmStatus SmPrimitiveCreation::CreateCurveSweep
     {
       sNurbs[ii]->SubdivideAtDiscontinuity
         ( *pContext,  // in : context for new object construction
-          SM_CT_C1,   // in : curve is split at internal continuities <= to this value
+          SM_CT_G1,   // in : curve is split at internal continuities <= to this value (WASMLib: was SM_CT_C1, which split them where they are C1 as well)
           c3DBSPLC1 ); // out: newly copied curves - may be 1 curve copy when no internal discontinuities
       if(c3DBSPLC1.GetSize() > 1)
       {

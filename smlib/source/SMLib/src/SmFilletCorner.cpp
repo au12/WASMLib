@@ -579,6 +579,43 @@ static SmBoolean same_convexity_edges // rtn: TRUE=convexities are the same, FAL
 
 } // end same_convexity_edges
 
+// WASMLib: do the two faces either side of an edge run into one another smoothly (within a tenth of a degree)?
+SmBoolean wl_RunsSmoothly( const SmEdgeuse * pEU )
+{
+  SmEdgeuse * pOther = pEU->GetRadial();
+  if ( pOther == NULL || pOther->GetEdge() != pEU->GetEdge() || !pEU->GetEdge()->IsManifold() ) { return FALSE; }
+  const SmExtent1d sIvl = pEU->GetEdge()->GetInterval();
+  for ( ULONG i=1; i<4; i++ )
+    {
+      SmPoint3d sP1, sP2; SmVector3d sB1, sB2, sN1, sN2;
+      const double dT = sIvl.Evaluate( 0.25*i );
+      if (   pEU   ->EvaluateBinormalStepOff( dT, 0.0, sP1, sB1, NULL, &sN1 ) != SM_SUCCESS
+          || pOther->EvaluateBinormalStepOff( dT, 0.0, sP2, sB2, NULL, &sN2 ) != SM_SUCCESS
+          || sB1.Unitize() != SM_SUCCESS || sB2.Unitize() != SM_SUCCESS || sN2.Unitize() != SM_SUCCESS ) { return FALSE; }
+      if ( smos_Fabs( sN2.Dot( sB1 ) ) > 2.0e-3 || sB1.Dot( sB2 ) > -0.9 ) { return FALSE; }
+    }
+  return TRUE;
+}
+
+// WASMLib: does an edge beside the one being rounded leave their corner on the other side from where the round goes? (On the face
+// the two share: then the round's end isn't on it but on the line it lies on, carried on past the corner.)
+static SmBoolean wl_LeavesTheOtherWay( const SmEdgeuse * pFilletEU, const SmEdgeuse * pSideEU, const SmVertex * pVertex )
+{
+  const SmEdge * pFE = pFilletEU->GetEdge(), * pSE = pSideEU->GetEdge();
+  const SmFace * aSide[2] = { pSideEU->GetFace(), pSideEU->GetRadial() ? pSideEU->GetRadial()->GetFace() : NULL };
+  const SmEdgeuse * aUse[2] = { pFilletEU, pFilletEU->GetRadial() };
+  for ( ULONG i=0; i<2; i++ )
+    {
+      if ( aUse[i] == NULL || ( aUse[i]->GetFace() != aSide[0] && aUse[i]->GetFace() != aSide[1] ) ) { continue; }
+      const SmExtent1d sF = pFE->GetInterval(), sS = pSE->GetInterval(); SmPoint3d sP; SmVector3d sInto, sPV[2];
+      const SmBoolean bStart = pSE->GetStartVertex() == pVertex;
+      if (   aUse[i]->EvaluateBinormal( pFE->GetStartVertex() == pVertex ? sF.GetMin() : sF.GetMax(), FALSE, sP, sInto ) != SM_SUCCESS
+          || pSE->GetCurve() == NULL || pSE->GetCurve()->Evaluate( bStart ? sS.GetMin() : sS.GetMax(), 1, bStart ? TRUE : FALSE, sPV ) != SM_SUCCESS ) { return FALSE; }
+      return ( bStart ? sPV[1] : -sPV[1] ).Dot( sInto ) < 0.0;
+    }
+  return FALSE;
+}
+
 /********************************************************************
 PURPOSE: Find all edgeuses (usually two) of this corner which bound
             a concave face
@@ -1342,6 +1379,7 @@ static int iDebugLevel = 0; // Note: Can't call DebugLevel() from a static metho
       // get edgeuse->edge FilletSolver and tolerance values
       SmEdgeuse      * pEdgeUse   = (*pSolverEUs)[ii];
       SmFilletSolver * pFilSolver = pExec->GetFilletSolverOfEdgeuse( pEdgeUse );
+      if ( pFilSolver == NULL ) { continue; } // WASMLib: (its fillet has been dropped)
       double           dTol       = pFilSolver->GetThisApproxTol3d();
       double           dTanTol    = pFilSolver->GetTangencyTolerance();
 
@@ -1715,6 +1753,11 @@ SmStatus SmFilletCorner::CalcCornerEdgeGeom()
           // NOTE: Basically, global Merge is to handle the cases
           // where fillets failed to intersect with a side face
 
+          // WASMLib: turn global merge on here, when a corner needs it. SetFilletParameters() resets the flag, so a
+          // caller's SetDoGlobalMerge(TRUE) before it (as SM_API does) was lost, and every fillet or chamfer whose
+          // end crosses more than one face (a round bigger than the bevel it runs into) was refused.
+          if ( pCurrEdge->GetFilletEdgeType() == SM_FE_FILLET_X_SIDE_FACE )
+            { m_pExecutive->SetDoGlobalMerge( TRUE ); }
           if (   !m_pExecutive->m_bDoGlobalMerge
               || pCurrEdge->GetFilletEdgeType() != SM_FE_FILLET_X_SIDE_FACE )
             {
@@ -1722,6 +1765,7 @@ SmStatus SmFilletCorner::CalcCornerEdgeGeom()
               SER(SM_ERR);
             }
           SmBrep *pBrep = pCurrEdge->GetBrep();
+          m_pExecutive->wl_EdgeGoing( pCurrEdge ); // WASMLib
           SER(pBrep->DeleteEdge(pCurrEdge));
           m_vEdges[ii] = NULL;
         }
@@ -2374,6 +2418,7 @@ SmStatus SmFilletCorner::SqueezeEdge
 
           m_vEdges[lFoundIndex] = NULL;
           //m_vEdges.SetAt(lFoundIndex);
+          m_pExecutive->wl_EdgeGoing( pFE ); // WASMLib
           SM_ASSERT(pFE != NULL) ; delete pFE ; pFE = NULL ;
         }
     }
@@ -2451,6 +2496,9 @@ SmBoolean bDebugMe=FALSE;
         }
     } // end m_bBlending == TRUE check
 
+  SmTArray<SmEdge*> aFilletedEdges, aDeletedEdges;   // WASMLib
+  pFilletExec->wl_FilletedEdges( aFilletedEdges );
+
   // for every corner FilletEdge - Merge corner edge into originating face (ony edges with orig m_pTargetBrep Faces get merged here)
   for (ii=0; ii<m_vEdges.GetSize(); ii++)
     {
@@ -2486,8 +2534,18 @@ SmBoolean bDebugMe=FALSE;
       for (jj=0; jj<sEdges.GetSize(); jj++)
         {
           SmEdge  * pEdge    = sEdges[jj];
-          SmCurve * p3DCurve = pEdge ? pEdge->GetCurve() : NULL ;
           if ( !pEdge ) { continue; } // gwc: does this happen?
+
+          // skip pEdge that can't be found on the m_pAttributeE->Users list
+          //cbi Couldn't we do this ahead of time?  Does the list change?
+          // WASMLib: it does: an edge squeezed out while an earlier fillet was put in is freed, and off the list. So the
+          // list is asked before the edge is (it was read first, for its curve).
+          pFilletExec->m_pAttributeE->GetUsers(sAllEdges);
+          ULONG lIndex;
+          if ( !sAllEdges.FindElement(pEdge,lIndex) )
+            { continue; }
+
+          SmCurve * p3DCurve = pEdge->GetCurve() ;
 
 #ifdef SM_DEBUG_CODE
           if ( bDebugMe ) 
@@ -2496,13 +2554,6 @@ SmBoolean bDebugMe=FALSE;
               sm_GraphicsLoop();
             }
 #endif // SM_DEBUG_CODE
-
-          // skip pEdge that can't be found on the m_pAttributeE->Users list
-          //cbi Couldn't we do this ahead of time?  Does the list change?
-          pFilletExec->m_pAttributeE->GetUsers(sAllEdges);
-          ULONG lIndex;
-          if ( !sAllEdges.FindElement(pEdge,lIndex) )
-            { continue; }
 
           // skip Edges that don't have just one face
           pEdge->GetFaces( sFEFaces );
@@ -2537,10 +2588,11 @@ SmBoolean bDebugMe=FALSE;
                                                               //      NULL to ignore
                                        pEdge,                 // in : opt already existing edge which corresponding to 3DCurve on pOtherSurface,
                                                               //      NULL to ignore
-                                       bDeletedTopology));    // out: TRUE = multiply mated Vertices or Edges squeezed in MergeCurveClasses().
+                                       bDeletedTopology,      // out: TRUE = multiply mated Vertices or Edges squeezed in MergeCurveClasses().
                                                               //      FALSE= no Vertices or Edges squeezed
-                                                              // out: ptrs to deleted edges
+                                       &aDeletedEdges));      // out: ptrs to deleted edges (WASMLib: asked for)
                                                               // out: ptrs to deleted vertices
+          SER( pFilletExec->wl_EdgesGone( aDeletedEdges, aFilletedEdges ) );   // WASMLib
 
           // If any Faces were split, check whether objects sitting on the
           // original Face are now in the new split Face.
@@ -3244,6 +3296,15 @@ SmStatus SmFilletCorner::MakeConstantRadiusFillet
         { lMaxContinuity = lContinuity; }
     }
 
+  // WASMLib: which side of each surface the ball lies on: the side the arc's center is on. It was always taken to be the
+  // side the normals point to, but which way those go depends on how the edges that were rounded happen to run. On the wrong
+  // side the ball is never found and the corner came out as a patch: three of a box's four corners did, and the fourth not.
+  SmVector3d sNormal0, sNormal1 ;
+  SER(pSurface0->EvaluateNormal(sUV,     TRUE,TRUE,sNormal0)) ;
+  SER(pSurface1->EvaluateNormal(sOtherUV,TRUE,TRUE,sNormal1)) ;
+  SmBoolean bNormalSide0 = sNormal0.Dot(rLineEnd - sPnt)      > 0.0 ;
+  SmBoolean bNormalSide1 = sNormal1.Dot(rLineEnd - sOtherPnt) > 0.0 ;
+
   // Make a constant radius fillet solver
   SmFilletSolver            * pNewFS = NULL;
   SmFilletLaw               * pLaw   = NULL;
@@ -3261,8 +3322,8 @@ SmStatus SmFilletCorner::MakeConstantRadiusFillet
                                                        dFilletRad,
                                                        *pSurface0,
                                                        *pSurface1,
-                                                       TRUE,
-                                                       TRUE);
+                                                       bNormalSide0,
+                                                       bNormalSide1);
           pNewFS->SetFilletSurfaceGenerator(&sFSGCircular);
           break;
       case SM_FSG_BLEND_CURVE:
@@ -3274,8 +3335,8 @@ SmStatus SmFilletCorner::MakeConstantRadiusFillet
                                                        dFilletRad,
                                                        *pSurface0,
                                                        *pSurface1,
-                                                       TRUE,
-                                                       TRUE);
+                                                       bNormalSide0,
+                                                       bNormalSide1);
           pNewFS->SetFilletSurfaceGenerator(&sFSGBlend);
           break;
       case SM_FSG_LINEAR:
@@ -4787,6 +4848,7 @@ SmStatus SmFillet3x2MixedConvexityCorner::CreateCornerPatch()
     }
   m_vVertices.RemoveAt(lFoundIndex);
 
+  m_pExecutive->wl_EdgeGoing( pFEOnEdge ); // WASMLib
   SM_ASSERT(pFEOnEdge != NULL) ; delete pFEOnEdge ; pFEOnEdge = NULL ;
 
   SmTArray<SmVertexuse*> sVUs;
@@ -4858,6 +4920,7 @@ iDebugLevel = DebugLevel();
     SmFilletExecutive * pExec = GetFilletExecutive();
     SmFilletSolver * pConvexSolver = pExec->GetFilletSolverOfEdgeuse(pConvexEdgeuse);
     SmFilletSolver * pConcaveSolver = pExec->GetFilletSolverOfEdgeuse(pConcaveEdgeuse);
+    NER(pConvexSolver); NER(pConcaveSolver); // WASMLib
     SmFilletGeom * pConvexFG = pConvexSolver->GetFirstFilletGeom();
     SmFilletGeom * pConcaveFG = pConcaveSolver->GetFirstFilletGeom();
 
@@ -4875,6 +4938,7 @@ iDebugLevel = DebugLevel();
     // This edgeuse is 'in-between' two filletted edgeuses
     SmFilletVertex * pFV0 = new (m_pPseudoBrep) SmFilletVertex(this);
     SmEdgeuse * pSideEU = sm_FindSideEdgeuse(pConcaveEdgeuse, pCurrEU, iDebugLevel );
+    NER(pSideEU); // WASMLib
     lRailIndex = pConcaveSolver->FindIndexOfRailXSideEdgeuse(pSideEU);
     SmFilletEdgeuse * pNewEdgeuse = NULL;
     SER(pConcaveFG->MakeRailEdgeuse(m_pPseudoBrep,lRailIndex,pFV0,pNewEdgeuse));
@@ -4911,6 +4975,7 @@ iDebugLevel = DebugLevel();
     SmFilletVertex * pFV2 = new (m_pPseudoBrep) SmFilletVertex(this);
     pFV2->SetFilletVertexType(SM_FV_RAIL_X_EXTENDED_EDGEUSE);
     pSideEU = sm_FindSideEdgeuse(pConvexEdgeuse,pCurrEU, iDebugLevel );
+    NER(pSideEU); // WASMLib
     lRailIndex = pConvexSolver->FindIndexOfRailXSideEdgeuse(pSideEU);
     SER(pConvexFG->MakeRailEdgeuse(m_pPseudoBrep,lRailIndex,pFV2,pNewEdgeuse));
     pFV2->SetPointClass(SM_PC_EDGEUSE, pSideEU);
@@ -5054,6 +5119,7 @@ iDebugLevel = DebugLevel();
   // locals - 1st outward bound fillet edgeuse, its FilletSolver, and its 1st fillet geom
   SmEdgeuse      * pFilEdgeuse   = (*m_pSolverEUs)[0];
   SmFilletSolver * pFilSolver    = GetFilletExecutive()->GetFilletSolverOfEdgeuse(pFilEdgeuse);
+  NER(pFilSolver); // WASMLib
   SmFilletGeom   * pFilletGeom   = pFilSolver->GetFirstFilletGeom();
   ULONG            lTotalEUs     = m_pAllEUs->GetSize();
   SmEdgeuse      * pSeamEdgeuse  = NULL;
@@ -6130,6 +6196,16 @@ int iDebugLevel = 0;
   bSideEdgeSameCvxty[0] = same_convexity_edges(pFilEdgeuse, pEU[0], m_cpVertex, iDebugLevel );
   bSideEdgeSameCvxty[1] = same_convexity_edges(pFilEdgeuse, pEU[1], m_cpVertex, iDebugLevel );
 
+  // WASMLib: where a side edge is neither an inside nor an outside one (the line where a rounded edge runs into the top beside
+  // it), which way it leaves the corner says whether the round comes to it where it is, and the end face runs on, or to the line it lies on
+  // carried on. Taken for one like the edge being rounded, the corner between a boss and a plate with rounded edges was refused;
+  // the round along the boss's own rim, which ends at the same line from the other side, does need it carried on.
+  for ( ii=0; ii<2; ii++ )
+    {
+      if ( bSideEdgeSameCvxty[ii] && !bSideEdgeSameCvxty[1-ii] && !bClosedSideEdge && wl_RunsSmoothly( pEU[ii] ) )
+        { bSideEdgeSameCvxty[ii] = wl_LeavesTheOtherWay( pFilEdgeuse, pEU[ii], m_cpVertex ); }
+    }
+
   SmBoolean bMixedCvxty = ! bSideEdgeSameCvxty[0] || ! bSideEdgeSameCvxty[1];
 
 
@@ -6160,10 +6236,12 @@ int iDebugLevel = 0;
           lSolverRailIndex = lThisRailIdx;
           pSideEU = sm_FindClosedSideEdgeuse(
                           lSolverRailIndex, pFilSolver, pEU[ lThisRailIdx ], iDebugLevel );
+          NER(pSideEU); // WASMLib
         }
       else
         { // Non-closed side edge (i.e. regular cases)
           pSideEU = sm_FindSideEdgeuse( pFilEdgeuse, pEU[ lThisRailIdx ], iDebugLevel  );
+          NER(pSideEU); // WASMLib
           lSolverRailIndex = pFilSolver->FindIndexOfRailXSideEdgeuse( pSideEU );
         }
 
@@ -6563,6 +6641,8 @@ SmFilletNx2Corner::SmFilletNx2Corner
 
 } // end SmFilletNx2Corner::SmFilletNx2Corner constructor
 
+SmBoolean SmFilletCorner::wl_bMitre = TRUE; // WASMLib
+
 /*******************************************************************//**
 PURPOSE: Make corner topology which consists of an array of
     SmFilletVertex and an array of SmFilletEdge.
@@ -6689,6 +6769,9 @@ iDebugLevel = DebugLevel();
   // Get Solvers and FilletGeoms for the two filleted edges at this vertex
   SmFilletSolver * pFilSolver1  = GetFilletExecutive()->GetFilletSolverOfEdgeuse(pBaseEdgeuse1);
   SmFilletSolver * pFilSolver2  = GetFilletExecutive()->GetFilletSolverOfEdgeuse(pBaseEdgeuse2);
+  // WASMLib: an edge between the two whose own fillet has been dropped (nothing left to round) has none to meet: read all the
+  // same, "null function or function signature mismatch"
+  NER(pFilSolver1); NER(pFilSolver2);
   SmFilletGeom   * pFilletGeom1 = pFilSolver1->GetFirstFilletGeom();
   SmFilletGeom   * pFilletGeom2 = pFilSolver2->GetFirstFilletGeom();
 
@@ -6703,6 +6786,7 @@ iDebugLevel = DebugLevel();
         {
           // This edgeuse is in between two filletted edgeuses
           SmEdgeuse      * pSideEU    = sm_FindSideEdgeuse( pBaseEdgeuse1, pCurrEU, iDebugLevel );
+          NER(pSideEU); NER(pSideEU->GetRadial()); // WASMLib
 
           //
           SmFilletVertex * pNewSideFV = new (m_pPseudoBrep) SmFilletVertex( this );
@@ -6758,8 +6842,10 @@ iDebugLevel = DebugLevel();
       m_vVertices.Add( pNewFaceFV );
 
       // mixed convexity case
+      // WASMLib: only when asked for: every other program lets the two run on until they meet (the regular bevel, below)
       if(   bMixedConvexity 
          && !m_bBevel 
+         && !wl_bMitre
          && dAngleDeg > 5.0 )
         {
           // Mixed-convexity 3x2 corner, will create a 3-sided corner face.
@@ -7003,6 +7089,7 @@ iDebugLevel = DebugLevel();
         GetFilletSolverOfEdgeuse(pBaseEdgeuse1);
     SmFilletSolver * pFilSolver2 = GetFilletExecutive()->
         GetFilletSolverOfEdgeuse(pBaseEdgeuse2);
+    NER(pFilSolver1); NER(pFilSolver2); // WASMLib
     SmFilletGeom * pFilletGeom1 = pFilSolver1->GetFirstFilletGeom();
     SmFilletGeom * pFilletGeom2 = pFilSolver2->GetFirstFilletGeom();
 
@@ -7028,6 +7115,7 @@ iDebugLevel = DebugLevel();
         m_vVertices.Add(pFV);
 
         SmEdgeuse * pSideEU = sm_FindSideEdgeuse(pBaseEdgeuse1, pCurrEU, iDebugLevel );
+        NER(pSideEU); // WASMLib
         pFV->SetPointClass(SM_PC_EDGEUSE,pSideEU);
         pFV->SetFilletVertexType(SM_FV_RAIL_X_EDGEUSE);
 
@@ -7391,11 +7479,14 @@ SmStatus SmFilletNx1ClosedCorner::AdjustTangentCorner()
   // There will be two FilletGeoms, but they are the same.
   // It contains the Fillet surface, rails, etc.
   SmTArray< SmFilletGeom* > sFilletGeoms;
+  if ( m_vVertices.GetSize() == 0 || m_vVertices[0] == NULL ) { SER( SM_ERR ); } // WASMLib
   m_vVertices[0]->GetFilletGeoms( sFilletGeoms );
+  if ( sFilletGeoms.GetSize() == 0 || sFilletGeoms[0] == NULL ) { SER( SM_ERR ); } // WASMLib
   SM_ASSERT( sFilletGeoms.GetSize() == 2 ); // We know we're a 4x2 tangent corner.
   SM_ASSERT( sFilletGeoms[0] == sFilletGeoms[1] );
   SmFilletGeom *pOrigFG = sFilletGeoms[0];  // Call it 'Original' because we might split it.
   SmSurface *pFilletSrf = pOrigFG->GetFilletSurface();
+  NER(pFilletSrf); // WASMLib: (a round that couldn't be made)
 
   SmExtent2d sSrfDomain = pFilletSrf->GetNaturalUVDomain();
   // u runs the long way, v goes across the fillet.
@@ -8695,6 +8786,7 @@ iDebugLevel = DebugLevel();
             NER(pNextFilSolver);
             SmFilletGeom * pPrevFilletGeom = pPrevFilSolver->GetFirstFilletGeom();
             SmEdgeuse * pSideEU = sm_FindSideEdgeuse(pPrevEU,pCurrEU, iDebugLevel );
+            NER(pSideEU); // WASMLib
             pCurrFV->SetPointClass(SM_PC_EDGEUSE, pSideEU);
             pCurrFV->SetFilletVertexType(SM_FV_RAIL_X_EDGEUSE);
 
@@ -8873,6 +8965,7 @@ SmStatus SmFilletDegenerateCorner::MakeCornerTopology
     pEU[1] = pFilEdgeuse->GetRadial()->GetCCWEdgeuse();
 
     SmFilletSolver * pFilSolver = m_pExecutive->GetFilletSolverOfEdgeuse(pFilEdgeuse);
+    NER(pFilSolver); // WASMLib
     SmFilletVertex * pFV = new (m_pPseudoBrep) SmFilletVertex(this);
     pFV->SetPointClass(SM_PC_VERTEX, (SmObject*)m_cpVertex);
     pFV->SetFilletVertexType(SM_FV_ON_VERTEX);

@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmFilletGeom.cpp
@@ -593,6 +595,203 @@ static int sm_ClassifyFacePoint( const SmPoint3d & rPos, SmFace *pOrigFace, SmFa
   return 0;
 
 } // end static sm_ClassifyFacePoint
+
+/*******************************************************************//**
+PURPOSE: WASMLib: where a fillet comes to its end level with the face there.
+
+NOTES:
+  A round between a boss and a plate whose edge is rounded ends in the plate's top, and at that corner of its end it's just as
+  level as the top is: the two surfaces touch there. So does the round along the boss's rim where it runs out into that rounded
+  edge. The general search for where they cross stops a little short of such a
+  corner, or never starts. Both corners are known, though, and across the fillet from one to the other there's one place on
+  every line that runs along it. Those are looked for between the level end and past the other one, where the fillet is on
+  either side of the plane, and a curve is drawn through them: more of them until halfway between any two it's as close to both
+  surfaces as was asked. An error (nothing made) when neither end is level, or there isn't one place to a line.
+***********************************************************************/
+static SmStatus wl_EndLevel
+  (const SmContext  & crContext,
+   SmSurface        * pFillet,
+   SmSurface        * pFlat,      // (the end face's surface: flat most often)
+   const SmPoint3d  & crStart,
+   const SmPoint3d  & crEnd,
+   double             dTol,
+   SmBSplineCurve  *& rp3DCurve,
+   SmBSplineCurve  *& rpUVCurve1,
+   SmBSplineCurve  *& rpUVCurve2)
+{
+  SmPoint3d sO; SmVector3d sN;
+  const SmBoolean bFlat = pFlat->IsPlanar( SM_EFF_ZERO, &sO, &sN );
+  if ( bFlat && sN.Unitize() != SM_SUCCESS ) { return SM_ERR; }
+  const SmExtent2d sFlatDom = pFlat->GetNaturalUVDomain();
+  // the point of it nearest to one, and the way out of it there
+  auto drop = [&]( const SmPoint3d & crP, const SmPoint2d * cpNear, SmPoint2d & rUV, SmPoint3d & rQ, SmVector3d & rN ) -> SmBoolean
+    {
+      SmBoolean bFound = FALSE, bMany = FALSE; double dDist = 0.0;
+      if ( pFlat->DropPoint( crP, sFlatDom, cpNear, bFound, rUV, dDist, bMany ) != SM_SUCCESS || !bFound ) { return FALSE; }
+      SmVector3d sD[4];
+      if ( pFlat->Evaluate( rUV, 1, 1, TRUE, TRUE, TRUE, sD ) != SM_SUCCESS ) { return FALSE; }
+      rQ = sD[0]; rN = sD[2] * sD[1];
+      return rN.Unitize() == SM_SUCCESS;
+    };
+
+  // the two corners in the fillet's own parameters
+  const SmExtent2d sDom = pFillet->GetNaturalUVDomain();
+  const double aLo[2] = { sDom.GetMin().x, sDom.GetMin().y }, aHi[2] = { sDom.GetMax().x, sDom.GetMax().y };
+  double aEnd[2][2];
+  for ( ULONG k=0; k<2; k++ )
+    {
+      SmPoint2d sUV; SmBoolean bFound = FALSE, bMany = FALSE; double dDist = 0.0;
+      if ( pFillet->DropPoint( k ? crEnd : crStart, sDom, NULL, bFound, sUV, dDist, bMany ) != SM_SUCCESS || !bFound || dDist > 20.0*dTol ) { return SM_ERR; }
+      aEnd[k][0] = sUV.x; aEnd[k][1] = sUV.y;
+    }
+  // which of the two goes across it: from one side to the other
+  double aSpan[2]; for ( ULONG j=0; j<2; j++ ) { aSpan[j] = smos_Fabs( aEnd[1][j] - aEnd[0][j] ) / ( aHi[j] - aLo[j] ); }
+  const ULONG lX = aSpan[0] > aSpan[1] ? 0 : 1, lY = 1 - lX;
+  if ( aSpan[lX] < 0.98 ) { return SM_ERR; }
+
+  auto at = [&]( double x, double y ) { return lX == 0 ? SmPoint2d( x, y ) : SmPoint2d( y, x ); };
+  SmPoint2d sLast; SmBoolean bLast = FALSE;
+  auto off = [&]( double x, double y, SmPoint3d & rP ) -> double
+    {
+      rP = SmPoint3d(0,0,0);
+      if ( pFillet->EvaluatePoint( at( x, y ), rP ) != SM_SUCCESS ) { return SM_BIG_DOUBLE; }
+      if ( bFlat ) { return ( rP - sO ).Dot( sN ); }
+      SmPoint2d sUV; SmPoint3d sQ; SmVector3d sM;
+      if ( !drop( rP, bLast ? &sLast : NULL, sUV, sQ, sM ) ) { return SM_BIG_DOUBLE; }
+      sLast = sUV; bLast = TRUE; return ( rP - sQ ).Dot( sM );
+    };
+
+  // the end that's level: along the fillet it doesn't leave the plane
+  double aSlope[2];
+  for ( ULONG k=0; k<2; k++ )
+    {
+      SmVector3d sMat[4]; // [0][0] [0][1] / [1][0] [1][1]
+      if ( pFillet->Evaluate( at( aEnd[k][lX], aEnd[k][lY] ), 1, 1, TRUE, TRUE, TRUE, sMat ) != SM_SUCCESS ) { return SM_ERR; }
+      SmVector3d sAlong = lX == 0 ? sMat[1] : sMat[2];
+      if ( sAlong.Unitize() != SM_SUCCESS ) { return SM_ERR; }
+      SmVector3d sM = sN; SmPoint2d sUV; SmPoint3d sQ;
+      if ( !bFlat && !drop( k ? crEnd : crStart, NULL, sUV, sQ, sM ) ) { return SM_ERR; }
+      aSlope[k] = smos_Fabs( sAlong.Dot( sM ) );
+    }
+  const ULONG lLevel = aSlope[0] < aSlope[1] ? 0 : 1;
+  if ( aSlope[lLevel] > 0.05 || aSlope[1-lLevel] < 4.0*aSlope[lLevel] ) { return SM_ERR; }
+  const double dYLevel = aEnd[lLevel][lY], dYOther = aEnd[1-lLevel][lY];
+  double dYPast = dYOther + 0.5*( dYOther - dYLevel );
+  if ( dYPast < aLo[lY] ) { dYPast = aLo[lY]; } if ( dYPast > aHi[lY] ) { dYPast = aHi[lY]; }
+  if ( smos_Fabs( dYPast - dYLevel ) < SM_EFF_ZERO*( aHi[lY] - aLo[lY] ) ) { return SM_ERR; }
+
+  for ( ULONG n=8; n<=128; n*=2 )
+    {
+      SmTArray<SmPoint3d> s3D, sFlat; SmTArray<double> sT, sY;
+      for ( ULONG i=0; i<=n; i++ )
+        {
+          const double dT = (double)i/n, dX = aEnd[0][lX] + dT*( aEnd[1][lX] - aEnd[0][lX] );
+          double dY; SmPoint3d sP;
+          if      ( i == 0 ) { dY = aEnd[0][lY]; sP = crStart; }
+          else if ( i == n ) { dY = aEnd[1][lY]; sP = crEnd; }
+          else
+            {
+              double a = dYLevel, b = dYPast, fa = off( dX, a, sP ), fb = off( dX, b, sP );
+              if ( !( fa*fb < 0.0 ) ) { return SM_ERR; }
+              // halved, and in between a straight line's guess, until there's nothing left to halve
+              for ( ULONG j=0; j<200 && smos_Fabs( b - a ) > 1.0e-14*( smos_Fabs(a) + smos_Fabs(b) + 1.0e-3 ); j++ )
+                {
+                  double c = ( j & 1 ) ? 0.5*( a + b ) : a - fa*( b - a )/( fb - fa );
+                  if ( !( ( c - a )*( c - b ) < 0.0 ) ) { c = 0.5*( a + b ); }
+                  const double fc = off( dX, c, sP );
+                  if ( fc == 0.0 ) { a = b = c; break; }
+                  if ( fa*fc < 0.0 ) { b = c; fb = fc; } else { a = c; fa = fc; }
+                }
+              dY = 0.5*( a + b ); off( dX, dY, sP );
+            }
+          SmPoint2d sOn; SmBoolean bFound = FALSE, bMany = FALSE; double dDist = 0.0; const SmPoint2d sBy( sFlat.GetSize() ? sFlat[sFlat.GetSize()-1].x : 0.0, sFlat.GetSize() ? sFlat[sFlat.GetSize()-1].y : 0.0 );
+          if ( pFlat->DropPoint( sP, sFlatDom, bFlat || !i ? NULL : &sBy, bFound, sOn, dDist, bMany ) != SM_SUCCESS || !bFound || dDist > 20.0*dTol ) { return SM_ERR; }
+          s3D.Add( sP ); sFlat.Add( SmPoint3d( sOn.x, sOn.y, 0.0 ) ); sT.Add( dT ); sY.Add( dY );
+        }
+      SmBSplineCurve * pC3 = NULL, * pC1 = NULL, * pC2 = NULL;
+      if ( SmBSplineCurve::InterpolatePoints( crContext, s3D,   &sT, 3, NULL, NULL, FALSE, SM_IT_CHORDLENGTH, pC3 ) != SM_SUCCESS || !pC3 ) { return SM_ERR; }
+      SmObjDelete sGone3( pC3 );
+      if ( SmBSplineCurve::InterpolatePoints( crContext, sFlat, &sT, 3, NULL, NULL, FALSE, SM_IT_CHORDLENGTH, pC2 ) != SM_SUCCESS || !pC2 ) { return SM_ERR; }
+      SmObjDelete sGone2( pC2 );
+
+      // that curve on the fillet, point for point (what the fillet is off by, however little, puts a hook in where they cross right
+      // at the level corner: the curve cuts it off, and is as close to both there as anywhere)
+      SmTArray<SmPoint3d> sOnIt; SmTArray<double> sTs; SmBoolean bClose = TRUE;
+      for ( ULONG i=0; i<=4*n && bClose; i++ )
+        {
+          const double dT = (double)i/( 4*n ); SmPoint3d sP; SmPoint2d sUV; SmBoolean bFound = FALSE, bMany = FALSE; double dDist = 0.0;
+          if      ( i == 0   ) { sUV = at( aEnd[0][lX], aEnd[0][lY] ); }
+          else if ( i == 4*n ) { sUV = at( aEnd[1][lX], aEnd[1][lY] ); }
+          else
+            {
+              const ULONG k = i/4; const double w = 0.25*( i - 4*k );
+              const SmPoint2d sNear = at( aEnd[0][lX] + dT*( aEnd[1][lX] - aEnd[0][lX] ), k < n ? ( 1.0 - w )*sY[k] + w*sY[k+1] : sY[n] );
+              SER( pC3->EvaluatePoint( dT, sP ) );
+              if ( pFillet->DropPoint( sP, sDom, &sNear, bFound, sUV, dDist, bMany ) != SM_SUCCESS || !bFound || dDist > 0.5*dTol ) { bClose = FALSE; }
+            }
+          sOnIt.Add( SmPoint3d( sUV.x, sUV.y, 0.0 ) ); sTs.Add( dT );
+        }
+      if ( !bClose ) { continue; }
+      if ( SmBSplineCurve::InterpolatePoints( crContext, sOnIt, &sTs, 3, NULL, NULL, FALSE, SM_IT_CHORDLENGTH, pC1 ) != SM_SUCCESS || !pC1 ) { return SM_ERR; }
+      SmObjDelete sGone1( pC1 );
+      // halfway between any two, is it on both? (how fast the fillet's own parameters go can jump from one of its spans to the
+      // next: there the two are level with one another but a little apart along the curve, which does no harm)
+      double dMost = 0.0;
+      for ( ULONG i=0; i<4*n; i++ )
+        {
+          SmPoint3d sP, sUV, sOn, sQ, sR; const double dT = ( i + 0.5 )/( 4*n );
+          SER( pC3->EvaluatePoint( dT, sP ) ); SER( pC1->EvaluatePoint( dT, sUV ) ); SER( pC2->EvaluatePoint( dT, sOn ) );
+          SER( pFillet->EvaluatePoint( SmPoint2d( sUV.x, sUV.y ), sQ ) ); SER( pFlat->EvaluatePoint( SmPoint2d( sOn.x, sOn.y ), sR ) );
+          double dLevel = bFlat ? smos_Fabs( ( sQ - sO ).Dot( sN ) ) : 0.0;
+          if ( !bFlat ) { SmPoint2d sIn; SmPoint3d sW; SmVector3d sM; const SmPoint2d sBy( sOn.x, sOn.y ); if ( !drop( sQ, &sBy, sIn, sW, sM ) ) { return SM_ERR; } dLevel = sQ.DistanceBetween( sW ); }
+          dMost = smos_Max( dMost, smos_Max( 0.25*sP.DistanceBetween( sQ ), smos_Max( dLevel, sP.DistanceBetween( sR ) ) ) );
+        }
+      if ( dMost > 0.5*dTol ) { continue; }
+
+      // (the curves in a surface's own parameters have two numbers to a point)
+      SmBSplineCurve * a2D[2] = { NULL, NULL };
+      for ( ULONG k=0; k<2; k++ )
+        {
+          ULONG lDim, lDeg; SmTArray<SmPoint3d> sCP; SmBSplineCurveForm eForm; SmTArray<ULONG> sMult; SmTArray<double> sKnots, sW; SmKnotType eKnots;
+          SER( ( k ? pC2 : pC1 )->GetCanonical( lDim, lDeg, sCP, eForm, sMult, sKnots, eKnots, sW ) );
+          if ( SmBSplineCurve::CreateCanonical( crContext, 2, lDeg, sCP, SM_CF_UNSPECIFIED, sMult, sKnots, SM_KT_UNSPECIFIED, NULL, NULL, a2D[k] ) != SM_SUCCESS || !a2D[k] )
+            { delete a2D[0]; return SM_ERR; }
+        }
+      sGone3.Clear(); rp3DCurve = pC3; rpUVCurve1 = a2D[0]; rpUVCurve2 = a2D[1];
+      return SM_SUCCESS;
+    }
+  return SM_ERR;
+}
+
+SmBoolean wl_RunsSmoothly( const SmEdgeuse * pEU ); // (SmFilletCorner.cpp)
+
+/*******************************************************************//**
+PURPOSE: WASMLib: a line carried on past the end of its edge, straight on or round the same circle.
+
+NOTES:
+  Where two faces run into one another smoothly (a rounded edge into the face beside it) their surfaces only touch along the line
+  between them, and no search for where they cross finds it past the edge's end. But it's straight, or part of a circle.
+***********************************************************************/
+struct wl_Line
+{
+  SmBoolean bRound; SmPoint3d sO; SmVector3d sD; double dR; // through sO along sD, or round the axis sD at sO
+
+  SmBoolean Of( const SmEdge * pEdge )
+    {
+      SmCurve * pC = pEdge ? pEdge->GetCurve() : NULL; if ( pC == NULL ) { return FALSE; }
+      bRound = FALSE; dR = 0.0;
+      if ( pC->IsLinear( SM_EFF_ZERO, &sO, &sD ) ) { return sD.Unitize() == SM_SUCCESS; }
+      SmAxis2Placement sFrame; double a = 0.0, b = 0.0;
+      if ( !pC->IsArc( 11, 1.0e-8, sFrame, dR, a, b ) ) { return FALSE; }
+      bRound = TRUE; sO = sFrame.GetOrigin(); sD = sFrame.GetZAxis(); return sD.Unitize() == SM_SUCCESS && dR > SM_EFF_ZERO;
+    }
+  // from the nearest point of it
+  SmVector3d From( const SmPoint3d & crP ) const
+    {
+      const SmVector3d w = crP - sO, h = w.Dot( sD )*sD; SmVector3d v = w - h; if ( !bRound ) { return v; }
+      const double l = v.Length(); return l < SM_EFF_ZERO ? h : h + ( 1.0 - dR/l )*v;
+    }
+};
 
 /*******************************************************************//**
 PURPOSE: Find the intersection curve of two surfaces.
@@ -2881,6 +3080,42 @@ SmStatus SmFilletVertex::CalcRailIntExtendedEdgeuse()
         }
     } // end iter every vertex->edge searching for one with desired classification
   NER(pCurrEdge);
+
+  // WASMLib: the line where a rounded edge runs into the face beside it, carried on: the round is level with both there, and that corner
+  // of its end isn't found by looking for where the round crosses the end. It's where two lines on one face cross, the rail and that one.
+  {
+    SmEdgeuse * pExt = ( !b3x2MixedCornerCase && GetPointClass() == SM_PC_EDGEUSE ) ? (SmEdgeuse*)GetPointClassObject() : NULL;
+    const SmVertex * cpV = m_cpCorner ? m_cpCorner->GetFilletedVertex() : NULL;
+    SmCurve * pRail = NULL;
+    for (ULONG i=0; i<sEdges.GetSize(); i++)
+      { if ( ((SmFilletEdge*)sEdges[i])->GetFilletEdgeType() == SM_FE_RAIL ) { pRail = sEdges[i]->GetCurve(); } }
+    wl_Line sLine;
+    if ( pExt && cpV && pRail && wl_RunsSmoothly( pExt ) && sLine.Of( pExt->GetEdge() ) )
+      {
+        // (the way the edge itself leaves the corner: the crossing is the other way)
+        const SmEdge * pE = pExt->GetEdge(); const SmExtent1d sIvl = pE->GetInterval(); SmPoint3d sPV[2];
+        const SmBoolean bStart = pE->GetStartVertex() == cpV;
+        SER( pE->GetCurve()->Evaluate( bStart ? sIvl.GetMin() : sIvl.GetMax(), 1, bStart ? TRUE : FALSE, sPV ) );
+        const SmVector3d sWay = bStart ? SmVector3d( sPV[1] ) : -SmVector3d( sPV[1] );
+        const SmExtent1d sR = pRail->GetNaturalInterval(); const ULONG n = 256;
+        SmPoint3d sP, sBest; SmVector3d sWas; double dBest = SM_BIG_DOUBLE, tWas = sR.GetMin();
+        for (ULONG i=0; i<=n; i++)
+          {
+            const double t = sR.Evaluate( (double)i/n );
+            SER( pRail->EvaluatePoint( t, sP ) ); const SmVector3d sNow = sLine.From( sP );
+            if ( i && sNow.Dot( sWas ) <= 0.0 )
+              {
+                double a = tWas, b = t; SmVector3d sA = sWas;
+                for (ULONG k=0; k<60; k++)
+                  { const double c = 0.5*(a+b); SER( pRail->EvaluatePoint( c, sP ) ); const SmVector3d sC = sLine.From( sP ); if ( sC.Dot( sA ) > 0.0 ) { a = c; sA = sC; } else { b = c; } }
+                const double d = sP.DistanceBetween( cpV->GetPoint() );
+                if ( sLine.From( sP ).Length() < 1.0e-6*( 1.0 + d ) && d < dBest && ( sP - cpV->GetPoint() ).Dot( sWay ) < 0.0 ) { dBest = d; sBest = sP; }
+              }
+            sWas = sNow; tWas = t;
+          }
+        if ( dBest < SM_BIG_DOUBLE ) { SetPoint( sBest ); SetStatus( SM_FIL_PROCESSED ); return SM_SUCCESS; }
+      }
+  }
 
   // set up surface/surface intersection
 
@@ -6272,6 +6507,12 @@ iDebugLevel = DebugLevel();
                                              iDebugLevel)     // in : iDebugLevel, 0 = No Debug output
           || !pNew3DCurve )
         {
+          // WASMLib: (one of its corners may lie where the two only touch)
+          pNew3DCurve = NULL;
+          wl_EndLevel( sContext, pFilletSurface1, pSurface, sStartPnt, sEndPnt, dApproxTol, pNew3DCurve, pUVCurve1, pUVCurve2 );
+        }
+      if ( !pNew3DCurve )
+        {
 
 #ifdef SM_DEBUG_CODE
           if ( iDebugLevel > 0 )
@@ -7692,6 +7933,21 @@ int iDebugLevel = 0;
     SmBSplineCurve * pNew3DCurve = NULL;
     SmBSplineCurve * pUVCurve1 = NULL;
     SmBSplineCurve * pUVCurve2 = NULL;
+
+    // WASMLib: between two faces that run into one another smoothly it goes straight on, or on round its circle
+    {
+        wl_Line sLine; SmEdgeuse * pOwn = pEdge->GetPrimaryEdgeuse();
+        if ( pOwn && wl_RunsSmoothly( pOwn ) && sLine.Of( pEdge ) && sLine.From( sStartPt ).Length() <= 10.0*dTol && sLine.From( sEndPt ).Length() <= 10.0*dTol && sDir.Length() > SM_EFF_ZERO )
+          {
+            if ( !sLine.bRound ) { SER( SmBSplineCurve::CreateLineSegment( crContext, 3, sStartPt, sEndPt, pNew3DCurve ) ); }
+            else { SER( SmBSplineCurve::CreateArcFromPoints( crContext, 3, sLine.sO, sStartPt, sEndPt, SM_CO_QUADRATIC, pNew3DCurve ) ); }
+            NER(pNew3DCurve);
+            SetCurve(pNew3DCurve, TRUE);
+            pNew3DCurve->SetOwner(this);
+            return SM_SUCCESS;
+          }
+    }
+
     double dAngleTol = 2.0*SM_PI/180.0;;
     SER(sm_SrfSrfIntersection(crContext,      // in : context for new object construction
                               pStartFV,       // in : 1st point known to be on intersection curve
@@ -8846,6 +9102,10 @@ static SmStatus JoinVertsByCapping
    SmTArray<SmOrientType> &      rOrients,           // i/o: OrderedEdge List1 Orientations
    int                           iDebugLevel)
 {
+  // WASMLib: a rail that was never drawn on its fillet's surface (a round far bigger than what it goes on) has none
+  NER( pUVCurve1 );
+  NER( pUVCurve2 );
+
 #ifdef SM_DEBUG_CODE
   // prettyPrint UVCurves
   if ( iDebugLevel > 0 )
@@ -9504,6 +9764,7 @@ iDebugLevel = DebugLevel();
   for ( long m=s3DCurves1.GetSize()-1; m>=0; m-- )
     {
       SmCurve * pCurve = s3DCurves1[m];
+      NER(pCurve); // WASMLib: (a rail or a side that couldn't be made)
       if ( pCurve->IsDegenerate() )
         {
           s3DCurves1.RemoveAt(m);
@@ -11906,6 +12167,8 @@ SmStatus SmFilletGeom::InsertIntersectionTopology
   SmBoolean bTopologyWasDeleted = FALSE;
   SmTArray< SmEdge* > aDeletedEdges;
   SmTArray< SmFace* > aNewFacesBrep;
+  SmTArray< SmEdge* > aFilletedEdges;   // WASMLib
+  pFilExec->wl_FilletedEdges( aFilletedEdges );
 
 #ifdef SM_DEBUG_CODE
 static ULONG lCount = 1 ; lCount++ ; 
@@ -11985,6 +12248,7 @@ static ULONG lDebugCount = 0 ;
           // If MergeCurveOnSurface deleted an edge that rThisRail points to,
           // clear out that pointer.
           rThisRail.ClearFilletBrepEdges( aDeletedEdges );
+          SER( pFilExec->wl_EdgesGone( aDeletedEdges, aFilletedEdges ) );   // WASMLib: ...and out of everything else's
 
           // If any Faces were split, check whether objects sitting on the
           // original Face are now in the new split Face.
@@ -12104,6 +12368,7 @@ static ULONG lDebugCount = 0 ;
       // If MergeCurveOnSurface deleted an edge that rThisRail points to,
       // clear out that pointer.
       pFE->ClearFilletBrepEdges( aDeletedEdges );
+      SER( pFilExec->wl_EdgesGone( aDeletedEdges, aFilletedEdges ) );   // WASMLib: ...and out of everything else's
 
       // If any Faces were split, check whether objects sitting on the
       // original Face are now in the new split Face.

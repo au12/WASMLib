@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************
 * FILE NAME --- SmProto.cpp
@@ -3316,7 +3318,18 @@ void SmProtoEdge::CombineProtoEdge( SmProtoEdge *pOtherPE )
 
   pOtherPE->m_pProtoTopoMgr = this->m_pProtoTopoMgr; // Presumably the same anyway...
 
-  m_sOverlappingPEs.Append( pOtherPE->m_sOverlappingPEs) ;
+  // WASMLib: what the other overlapped with overlaps with this one now, and says so too: it went on naming the other, which is
+  // about to be freed
+  m_sOverlappingPEs.AppendUnique( pOtherPE->m_sOverlappingPEs) ;
+  while(m_sOverlappingPEs.Remove( pOtherPE)) { }
+  while(m_sOverlappingPEs.Remove( this)) { }
+  for(ii=0;ii<m_sOverlappingPEs.GetSize();ii++)
+    {
+      SmTArray<SmProtoEdge *> & rBack = m_sOverlappingPEs[ii]->m_sOverlappingPEs ;
+      SmBoolean bNamed = FALSE ;
+      while(rBack.Remove( pOtherPE)) { bNamed = TRUE ; }
+      if(bNamed) { rBack.AddUnique( this) ; }
+    }
 
   SmProtoVertex *pThisStartPV  = this->GetStartProtoVertex();
   SmProtoVertex *pOtherStartPV = pOtherPE->GetStartProtoVertex();
@@ -4405,6 +4418,13 @@ SmStatus SmProtoTopologyManager::RemoveProtoEdge( SmProtoEdge * pPE )
 
   if(pStartPV) pStartPV->RemoveProtoEdge(pPE) ;
   if(pEndPV)   pEndPV->RemoveProtoEdge(pPE) ;
+
+  // WASMLib: nor does any other edge name it as one it overlaps: whoever takes an edge out here frees it next
+  for(idx=0;idx<m_sPEs.GetSize();idx++)
+    {
+      SmTArray<SmProtoEdge *> & rOverlaps = m_sPEs[idx]->GetOverlappingPEs() ;
+      while(rOverlaps.GetSize() && rOverlaps.Remove( pPE)) { }
+    }
 
   // all done
   return SM_SUCCESS;
@@ -5989,6 +6009,7 @@ SmStatus SmProtoTopologyManager::GlueCoincidentBrepVertices()
           SmXSectTol3d sXSectTol1, sXSectTol2;
 
           SmBoolean bDeleted1 = FALSE, bDeleted2 = FALSE;
+          SmBoolean bGone1 = FALSE, bGone2 = FALSE;   // WASMLib: pBrep1Vtx2 / pBrep2Vtx2 has been freed
           ULONG lIdx;
           if(sDeletedVertices1.FindElement(pBrep1Vtx2, lIdx) )
           { 
@@ -6036,6 +6057,7 @@ SmStatus SmProtoTopologyManager::GlueCoincidentBrepVertices()
           {
               if(pBrep1Vtx1 != pBrep1Vtx2 )
               {
+                  m_pTI->wl_PairGoesTo( pBrep1Vtx2, pBrep1Vtx1, FALSE) ;   // WASMLib
                   GetWhichBrep(1)->GlueVertices( pBrep1Vtx1, pBrep1Vtx2) ;
                   sDeletedVertices1[jj] = pBrep1Vtx2;
                   pVD2->SetFinalVertex( 1, NULL) ;
@@ -6052,8 +6074,10 @@ SmStatus SmProtoTopologyManager::GlueCoincidentBrepVertices()
                   {
                       // If any to-be-deleted topology is mated, remove the relationship when done.
                       // (They shouldn't be mated at this point though, but just in case.)
-                      SmEdge   *pEdgeMate     = SM_CAST_PTR( SmEdge,   m_pTI->GetOtherMate( pE1 ));
-                      SmVertex *pOtherVtxMate = SM_CAST_PTR( SmVertex, m_pTI->GetOtherMate( pBrep1Vtx2 ));
+                      // WASMLib: before it goes, and by the right map (the Other Brep's edges and vertices were looked
+                      // up as this Brep's, so never found); the vertex's goes to the one that stays. pBrep1Vtx2 may be
+                      // gone already, with an earlier edge between the two.
+                      m_pTI->wl_PairGoesTo( pE1, NULL, FALSE) ;
 
                       SmVertex *pOtherVtx = pE1->GetOtherVertex( pBrep1Vtx1) ;
                       SmCurve  *pCurve    = pE1->GetCurve();
@@ -6063,19 +6087,16 @@ SmStatus SmProtoTopologyManager::GlueCoincidentBrepVertices()
                       }
                       else
                       {
+                          if( !bGone1 ) { m_pTI->wl_PairGoesTo( pBrep1Vtx2, pBrep1Vtx1, FALSE) ; }   // WASMLib
                           eStat = this->GetWhichBrep(1)->SqueezeEdge( pE1, pBrep1Vtx1) ;  // This deletes pBrep1Vtx2.
                           sDeletedVertices1[jj] = pBrep1Vtx2;
+                          bGone1 = TRUE;   // WASMLib
                       }
                       sDeletedEdges1.Add( pE1) ;
 
                       if(eStat == SM_SUCCESS )
                       {
                           bDeleted1 = TRUE;
-
-                          if(pEdgeMate != NULL )
-                            { m_pTI->RemoveRelationship( pE1, pEdgeMate) ; }
-                          if(pOtherVtxMate != NULL )
-                            { m_pTI->RemoveRelationship( pBrep1Vtx2, pOtherVtxMate) ; }
 
 
                           //cbi Update this ProtoTopoMgr: need to find the EdgeDefs for pE1, pE2.
@@ -6107,12 +6128,16 @@ SmStatus SmProtoTopologyManager::GlueCoincidentBrepVertices()
                   {
                       // Here we have coincident Vertices connected by a long Edge.
                       // We should Glue these.
-                      if(pBrep1Vtx1 != pBrep1Vtx2 )
+                      // WASMLib: ...once. With two edges between them, the short one squeezed or the first long one
+                      // glued has freed pBrep1Vtx2 already: glued again, it was read and written after it was freed.
+                      if( !bGone1 && pBrep1Vtx1 != pBrep1Vtx2 )
                       {
+                          m_pTI->wl_PairGoesTo( pBrep1Vtx2, pBrep1Vtx1, FALSE) ;   // WASMLib
                           GetWhichBrep(1)->GlueVertices( pBrep1Vtx1, pBrep1Vtx2) ;
                           sDeletedVertices1[jj] = pBrep1Vtx2;
                           pVD2->SetFinalVertex( 1, NULL) ;
                           bDeleted1 = TRUE;
+                          bGone1 = TRUE;   // WASMLib
                       }
                   }
 
@@ -6128,6 +6153,7 @@ SmStatus SmProtoTopologyManager::GlueCoincidentBrepVertices()
           {
               if(pBrep2Vtx1 != pBrep2Vtx2 )
               {
+                  m_pTI->wl_PairGoesTo( pBrep2Vtx2, pBrep2Vtx1, TRUE) ;   // WASMLib
                   GetWhichBrep(2)->GlueVertices( pBrep2Vtx1, pBrep2Vtx2) ;
                   sDeletedVertices2[jj] = pBrep2Vtx2;
                   pVD2->SetFinalVertex( 2, NULL) ;
@@ -6144,8 +6170,10 @@ SmStatus SmProtoTopologyManager::GlueCoincidentBrepVertices()
                   {
                       // If any to-be-deleted topology is mated, remove the relationship when done.
                       // (Note, they shouldn't be mated at this point though, but just in case.)
-                      SmEdge   *pEdgeMate     = SM_CAST_PTR( SmEdge,   m_pTI->GetOtherMate( pE2 ));
-                      SmVertex *pOtherVtxMate = SM_CAST_PTR( SmVertex, m_pTI->GetOtherMate( pBrep2Vtx2 ));
+                      // WASMLib: before it goes, and by the right map (the Other Brep's edges and vertices were looked
+                      // up as this Brep's, so never found); the vertex's goes to the one that stays. pBrep2Vtx2 may be
+                      // gone already, with an earlier edge between the two.
+                      m_pTI->wl_PairGoesTo( pE2, NULL, TRUE) ;
 
                       SmVertex *pOtherVtx = pE2->GetOtherVertex( pBrep2Vtx1) ;
                       if(pOtherVtx == pBrep2Vtx1 )
@@ -6154,19 +6182,16 @@ SmStatus SmProtoTopologyManager::GlueCoincidentBrepVertices()
                       }
                       else
                       {
+                          if( !bGone2 ) { m_pTI->wl_PairGoesTo( pBrep2Vtx2, pBrep2Vtx1, TRUE) ; }   // WASMLib
                           eStat = this->GetWhichBrep(2)->SqueezeEdge( pE2, pBrep2Vtx1) ;  // This deletes pBrep2Vtx2.
                           sDeletedVertices2[jj] = pBrep2Vtx2;
+                          bGone2 = TRUE;   // WASMLib
                       }
                       sDeletedEdges2.Add( pE2) ;
 
                       if(eStat == SM_SUCCESS )
                       {
                           bDeleted2 = TRUE;
-
-                          if(pEdgeMate != NULL )
-                            { m_pTI->RemoveRelationship( pE2, pEdgeMate) ; }
-                          if(pOtherVtxMate != NULL )
-                            { m_pTI->RemoveRelationship( pBrep2Vtx2, pOtherVtxMate) ; }
 
                           // Note, the EdgeDef for the Brep1 Edge would presumably be the same
                           // as that for the Brep2 Edge, so deleting the first one will probably
@@ -6199,12 +6224,16 @@ SmStatus SmProtoTopologyManager::GlueCoincidentBrepVertices()
                   {
                       // Here we have coincident Vertices connected by a long Edge.
                       // We should Glue these.
-                      if(pBrep2Vtx1 != pBrep2Vtx2 )
+                      // WASMLib: ...once. With two edges between them, the short one squeezed or the first long one
+                      // glued has freed pBrep2Vtx2 already: glued again, it was read and written after it was freed.
+                      if( !bGone2 && pBrep2Vtx1 != pBrep2Vtx2 )
                       {
+                          m_pTI->wl_PairGoesTo( pBrep2Vtx2, pBrep2Vtx1, TRUE) ;   // WASMLib
                           GetWhichBrep(2)->GlueVertices( pBrep2Vtx1, pBrep2Vtx2) ;
                           sDeletedVertices2[jj] = pBrep2Vtx2;
                           pVD2->SetFinalVertex( 2, NULL) ;
                           bDeleted2 = TRUE;
+                          bGone2 = TRUE;   // WASMLib
                       }
                   }
 
@@ -6270,7 +6299,7 @@ SmStatus SmProtoTopologyManager::GlueCoincidentBrepVertices()
 
               for(mm=0;mm<rEdgeDefs.GetSize();mm++)
               {
-                  SmEdgeDefinition *pThisED = rEdgeDefs[mm];
+                  SmEdgeDefinition *pThisED = rEdgeDefs[mm], *pGone = pThisED;   // WASMLib: pGone, to compare by only
 
                   if(sDeletedEdges1.IsIn( pThisED->GetFinalEdge( 1 ) )
                     || sDeletedEdges2.IsIn( pThisED->GetFinalEdge( 2 ) ) )
@@ -6280,6 +6309,9 @@ SmStatus SmProtoTopologyManager::GlueCoincidentBrepVertices()
                       // the Breps' Edges (the deleted Edge took its own along). The destructor
                       // deletes only the curves no Brep took.
                       delete pThisED; pThisED = NULL;
+                      // WASMLib: it's off the list, and the next one is in its place: that was passed over, and went on
+                      // holding an edge that had been freed
+                      if(mm >= rEdgeDefs.GetSize() || rEdgeDefs[mm] != pGone) { mm--; }
                   }
               }
           }
@@ -6308,6 +6340,7 @@ SmStatus SmProtoTopologyManager::GlueCoincidentBrepVertices()
                         || sDeletedEdges2.IsIn( pThisED->GetFinalEdge( 2 ) ) )
                       {
                           this->RemoveEdgeDefinition( pThisED, FALSE) ;
+                          if(nn >= rEdgeDefs.GetSize() || rEdgeDefs[nn] != pThisED) { nn--; }   // WASMLib: the same here
 
                           // This EdgeDef would have to be in one of the ProtoEdges,
                           // and so would have been destroyed in the previous loop.
@@ -6882,8 +6915,14 @@ SmBoolean bDebugMe3=FALSE;
 
           pPE1ToCombine->CombineProtoEdge( pPE2ToCombine) ;
 
+          // WASMLib: when it's the second edge itself that has become part of the first, that's the end of it here. What's
+          // left of it is ProtoEdges of their own, each looked at against the first when its turn comes; carrying on with
+          // the crossings still on the list read it after it was freed.
+          const SmBoolean bGone2 = (pPE2ToCombine == pPE2) ;
+
           this->RemoveProtoEdge( pPE2ToCombine) ;
           delete pPE2ToCombine; pPE2ToCombine=NULL;
+          if(bGone2) { return SM_SUCCESS ; }
 
         } // end Range solution branch.
 
@@ -7078,6 +7117,8 @@ SmBoolean bDebugMe=FALSE;
   
   // For each overlap: find one good intersection based on lowest dimensional topology.
   
+  ULONG lGroups = 0 ; const ULONG lMostGroups = rPEs.GetSize() / 2 + 8 ; // WASMLib
+
   // For each PE (at least one of the SrcTopos should be an edge.)
   for(ii=0;ii<rPEs.GetSize();ii+=bFoundOverlapGroup ? 0 : 1)  // repeat index when rPEs gets changed by removing a OverlappingPEs group
     {
@@ -7088,6 +7129,11 @@ SmBoolean bDebugMe=FALSE;
       // skip PEs not in a Overlapping PE Group
       if(bFoundOverlapGroup == FALSE )
         { continue ; }
+
+      // WASMLib: what takes a group's place shouldn't overlap anything itself. Where it does (a fillet's rail that all but
+      // runs along an edge it crosses), the next group is made of what the last one left, and so on for ever.
+      if(++lGroups > lMostGroups)
+        { SER_MSG(SM_ERR, _T("edges that overlap however they're cut up")) ; }
   
       // arrive here when 
       //  sOverlappingPEs = accumulated list of pPE[ii]->OverlappingPE[jj]->OverlappingPEs

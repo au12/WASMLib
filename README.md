@@ -10,14 +10,17 @@ intersections, healing, tessellation. WASMLib carries its `SMLib` and `SM_API` s
 - **A faster SMLib.** WASMLib's changes to SMLib are commits in this repo, each listed with its measurement in
   [`smlib/README.md`](smlib/README.md): surface derivatives summed the textbook way (and, for degrees 1–3, in code
   written for the degree), booleans that skip face pairs, coplanar edges, edges and vertices that can't meet, deleting
-  faces and closing regions without walking the whole shell each time, loop lists gathered in one pass, volumes that
-  integrate the volume rather than every mass property, point tests on flat faces that skip loops the point is
-  nowhere near, and trim curves on cylinders, cones and balls worked out in closed form rather than traced. The same answers (volumes within the accuracy asked for); in DadCAD a knurled knob builds 3.9× faster
+  faces and closing regions without walking the whole shell each time, loop lists gathered in one pass, volumes,
+  areas and centroids summed by Gauss's rule from corner to corner instead of stepped along (exact to about eight figures
+  however loosely they're asked for, and quicker), point tests on flat faces that skip loops the point is
+  nowhere near, and trim curves on cylinders, cones and balls worked out in closed form rather than traced. In DadCAD a knurled knob builds 3.9× faster
   than on the unchanged SMLib, engraved text 2.2–2.4×, a plate of 48 holes 1.7×, a filleted box 1.4×, a shell 1.3×.
-- **Fillets SMLib got wrong, fixed in it.** A fillet surface that ran on past an edge's end but not past its start
-  (so the mirror image of a fillet that worked failed), and a closed surface's seam at a fillet's end taken for a side
-  edge. Both in [`smlib/README.md`](smlib/README.md), found by replaying the failing call natively.
-
+- **A sounder SMLib.** Its booleans returned the wrong solid with `SM_SUCCESS` about once in thirty on random parts made of
+  boxes, cylinders, cones, balls and rings; held to plain geometry, none of 5 844 is wrong now and 6 are refused. Fillets
+  that failed one way round and not the other, triangles inside out, solid and empty space swapped, and the memory faults
+  behind crashes that couldn't be told from anything: each with what went wrong and what was measured in
+  [`smlib/README.md`](smlib/README.md#bugs-fixed), found by making the failing call again natively
+  (`tools/native/`), every call of an app's test suite under AddressSanitizer among them.
 - **All of SM_API, one to one** — 176 functions, generated from upstream's headers (`tools/gen_smapi.py`), with
   TypeScript declarations carrying upstream's parameter notes.
 - **An object layer** for what SM_API leaves to C++ callers, batched so JavaScript asks once per question: walking a
@@ -33,7 +36,11 @@ intersections, healing, tessellation. WASMLib carries its `SMLib` and `SM_API` s
   grid's rim is stitched to the points its neighbours were tessellated at (seams taken from the grid itself, corners
   shared exactly), so the mesh is watertight and fit to export. Only the faces beside a grid are tessellated for it, not
   the whole Brep: an M8 × 30 bolt exports in 0.44 s instead of 2.2 s, with under 2% of its thread's triangles folded
-  (6–32% from the mesher). A grid that can't be sealed falls back to the whole Brep tessellated.
+  (6–32% from the mesher). A grid that can't be sealed falls back to the whole Brep tessellated. Flat faces with
+  straight sides aren't tessellated at all in a body of hundreds of them: they take no more than their corners
+  (10,800 of them drew in 2.3 s, now 0.1). A thread's flank with something cut through it is meshed straight
+  from its outline, which no grid follows (SMLib folded its triangles and they were made again anyway): a knob with a
+  tapped M3 set-screw hole drew in 4.3 s, now 0.5.
 - **Solids SMLib has no call for** (`bind/build.cpp`): a **screw sweep** — a closed profile moved along an axis while
   it turns about it (threads, helical gears, twisted vases) — as one B-spline face per profile curve, fitted to the
   true screw surface within a tolerance you give, its faces glued along the edges known to meet (SMLib's general stitch
@@ -42,7 +49,12 @@ intersections, healing, tessellation. WASMLib carries its `SMLib` and `SM_API` s
   exactly; **`mergeDisjoint`**, Breps
   copied side by side into one with no intersecting (SM_API's list union drops pieces of disjoint ones); and
   **`brepBox`**, a bounding box as quick as SMLib's own but tight on turned round faces, whose control nets bulge up
-  to two fifths of a radius outside them (SMLib's tight box is ~800× slower on a plate with 48 holes).
+  to two fifths of a radius outside them (SMLib's tight box is ~800× slower on a plate with 48 holes). **`dropCaches`**
+  lets go of what SMLib keeps worked out about a Brep's surfaces and curves where it's big: a long thread's flank keeps
+  136 MB beside the 1 MB that says what it is. **`cornerBox`** is the box round a Brep's corners alone, at once,
+  to tell whether a boolean's result reaches further than it can. **`mitredFillets`** says how two fillets end that meet
+  beside an unrounded edge of the other kind (a pocket's rim, at its corners): on until they meet, as other CAD programs do
+  (how it starts), or with SMLib's own rounded patch between them.
 - **Sweeps along a path of several curves** (`sweepPath`) — SMLib's curve sweep takes one curve, and moves the
   profile's first point (or its middle) onto it; its planar-path sweep re-places the profile by its own rule.
   `sweepPath` keeps the profile where it was drawn: along a line it's pushed (a prism), round an arc turned about the
@@ -53,16 +65,41 @@ intersections, healing, tessellation. WASMLib carries its `SMLib` and `SM_API` s
 - **Shapes from elsewhere** (`brepFromFaces`) — faces given as NURBS surfaces with loops of NURBS curves, made one
   by one and stitched into a solid: how DadCAD brings STEP files (read in TypeScript), OpenCascade's old BRep files and
   solids rebuilt from meshes into SMLib. A face whose curves stray off its surface (a fitted patch held to fitted
-  edges) is made from trim curves worked out on the surface instead; the areas of the faces you name come back as
-  made, to check them by. Knots must be clamped; a solid with hollows is built whole and the hollows taken away.
+  edges) is made from trim curves worked out on the surface instead; the areas of the faces you name come back,
+  measured once everything is sewn (measuring one first gives it trim curves, and the sewing then goes another way). Knots must be clamped; a solid with hollows is built whole and the hollows taken away. Give
+  each curve the name of the edge it is (`ids`) and edges of one name are joined to each other, up to 0.05 mm apart,
+  before SMLib's stitch looks for what lies close: a file whose edges stray, or are shorter than its corners are off,
+  goes together as it says it should.
+- **A mesh as a solid, and back** (`brepFromMesh`, `flatMesh`, `flatTurns`; `bind/flat.h`) — a closed triangle mesh
+  made into a Brep with its flat areas one face each, holes and all, corners and edges shared from the start and nothing
+  sewn: 25,000 triangles in 0.4 s and 4 kB a face (sewn, 12 s and 17 kB, and one real mesh in five didn't close). And a
+  body of flat faces with straight sides given back as the closed mesh it is, with the turn at each of its edges.
 - **A STEP (AP214) writer** — SMLib has none. Planes, cylinders, cones, spheres, tori, lines, circles and ellipses
-  are written as such, everything else as (rational) B-splines from SMLib's own control nets, with names and
-  colours; a solid with hollows as one solid with voids. Checked by reading the files back into OpenCascade (volumes
+  are written as such however SMLib holds them (a revolve's side is a surface of revolution to it), everything else as
+  (rational) B-splines from SMLib's own control nets, with names and colours; a solid with hollows as one solid with
+  voids, solids that touch along an edge each on its own. Checked by reading the files back into OpenCascade (volumes
   agree, shapes valid).
+- **Is it right?** (`bind/check.h`, `objects.cpp`) `brepFaults` finds what keeps a Brep from being a clean solid: open and
+  loose edges, outlines that don't come round, a wall left between two bodies joined. `booleanWitness` takes points on
+  the bodies before a boolean and says what must become of each; `witnessWrong` holds the result to them. `hairApart`
+  finds two bodies with something a few thousandths of a millimetre out of line, where a boolean can go wrong without a
+  word, and the move that lines them up; `withoutSlivers` takes out the faces next to nothing wide that leaves behind.
+  `settleRegions` works out afresh which side of each skin is solid: a profile with a hole in it, turned all the way round,
+  comes from SMLib as two solids.
+- **Tidying** (`objects.cpp`) `seamsAway` takes out the line where the side of a cylinder, cone, ball or ring is cut in two only
+  because its surface starts there: the surface is turned until it starts where the side isn't, and the pieces are one again.
+  `startLine` says so of an edge between two pieces of a spline surface, which can't be turned. `netPoints`
+  says how many control points a Brep carries, `withAnalytics` puts the plain surface back where a spline is one.
+- **Faces meshed afresh** (`bind/mesh.h`, `bind/facemesh.h`): SMLib's tessellator now and then folds a face's triangles,
+  or cuts across it, where an outline just touches itself or runs into a cone's tip. Each face's triangles are looked at,
+  and one that's wrong is triangulated again from its outline (constrained Delaunay in the parameter plane, on the
+  neighbours' own edge points, so the whole stays watertight). A face whose edges lie a little off it, as those of a part
+  read from a mesh or another program's file do, is held to no more than they allow. One it can't get right either is named in
+  the result's `wrong`.
 
 | | |
 |---|---|
-| WebAssembly | 7.1 MB (2.4 MB gzip, 2.0 MB brotli) |
+| WebAssembly | 7.4 MB (2.5 MB gzip, 1.8 MB brotli) |
 | Start-up | ~40 ms to instantiate in Node 22 |
 | Upstream's SM_API test suite | **127 / 127 pass** with WASMLib's changes, as without — in WebAssembly (57 s; 78 s without them) and natively (53 s, g++ -O2; 73 s without) |
 | Build | Emscripten 7.0: `-O3 -flto -msimd128 -fwasm-exceptions`, 16 MB stack, growable heap to 4 GB |
@@ -106,6 +143,7 @@ tools/build.sh                           # → dist/wasmlib.mjs, dist/wasmlib.wa
 tools/build.sh test                      # also upstream's SM_API test suite, run in Node
 tools/build.sh native                    # the same suite built natively (the reference)
 tools/native/build.sh                    # native replays of real calls, to profile (build-native/replay shell|holes|bolt…)
+tools/native/build.sh player -fsanitize=address   # an app's recorded calls made again under a memory checker (build-asan/player)
 npm test                                 # WASMLib's own checks of its JavaScript API
 ```
 
@@ -144,9 +182,9 @@ four-way run).
 ## What SMLib doesn't do
 
 No STEP or IGES import (DadCAD reads STEP itself and builds the faces with `brepFromFaces`), no conversion of a mesh
-into a Brep, no draft of existing faces, no two-distance chamfer, no imprinting of curves onto a face (only projecting
-through a whole body), no twisted extrusion (WASMLib's screw sweep is that), no sweep along several curves
-(`sweepPath` is that). DadCAD's backend builds the draft, the chamfer and the imprint from what SMLib does have; see
+into a Brep (`brepFromMesh` is that), no draft of existing faces, no two-distance chamfer, no imprinting of curves onto a
+face (only projecting through a whole body), no twisted extrusion (WASMLib's screw sweep is that), no sweep along several
+curves (`sweepPath` is that). DadCAD's backend builds the draft, the chamfer and the imprint from what SMLib does have; see
 its `src/kernel/geom/wasmlib`.
 
 ## Licence

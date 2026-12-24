@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************
 * FILE NAME --- SmMerge.cpp
@@ -9,6 +11,11 @@
 #include "StdAfx.h"
 
 #include <SmMerge.h>
+
+#include <unordered_map> // WASMLib: labels by face
+#include <unordered_set>
+#include <vector>
+#include <cmath>
 
 #include <SmBrepData.h>
 #include <SmBrepCache.h>
@@ -2423,6 +2430,75 @@ SmStatus SmMerge::NonManifoldBoolean
 } // end SmMerge::NonManifoldBoolean
 
 /*******************************************************************//**
+PURPOSE --- WASMLib: each face's surface cut down to about where the face is
+
+USAGE NOTES --- A face that a boolean cuts in pieces leaves each of them the whole of its surface. A thread along the edge of a
+plate is cut into a face for each turn, 28 of them, each with a copy of all 88 000 control points of the thread's flank: 79 MB,
+and 3.8 GB once SMLib has divided up each of the copies (SmSurfaceCache) for the next boolean, which took half a minute over it.
+Only the spans under the face are kept, and some round it: the same surface by the same parameters, so the trim curves hold.
+So it's done as soon as a boolean has cut the faces up, for the big ones: before that a set screw's thread, its root just through both
+sides of a gear, was 60 pieces with a tree of 78 MB each, 5 GB at its most. And for the rest when it's over.
+Where a loop goes round the surface without coming back to where it began in its parameters, or is only a corner, the face
+reaches further than its curves show (over a pole or a seam), and the surface is left alone.
+***********************************************************************/
+void wl_OnlyUnderTheFace( SmBrep* pBrep, ULONG lLeast )   // in : surfaces with fewer knots than that (one way times the other) are left
+{
+    if( pBrep == NULL ) return;
+    SmTArray<SmFace*> sFaces;
+    pBrep->GetFaces( sFaces );
+    for( ULONG i = 0; i < sFaces.GetSize(); i++ )
+    {
+        SmFace* pFace = sFaces[i];
+        if( pFace->GetSurface() == NULL || pFace->GetSurface()->GetType() != SmBSplineSurface_TYPE || pFace->GetSurface()->GetOwner() != pFace ) continue;
+        SmBSplineSurface* pSurface = (SmBSplineSurface*)pFace->GetSurface();
+        SmTArray<double> sU, sV;
+        pSurface->GetKnots( SM_SP_U, sU );
+        pSurface->GetKnots( SM_SP_V, sV );
+        if( sU.GetSize() * sV.GetSize() < lLeast ) continue;
+
+        const SmExtent2d sAll = pSurface->GetNaturalUVDomain();
+        const SmVector2d sSize = sAll.GetSize();
+        SmExtent2d sOn = pFace->GetUVDomain();
+        if( sOn.GetSize().x >= 0.8 * sSize.x && sOn.GetSize().y >= 0.8 * sSize.y ) continue;
+        SmTArray<SmLoopuse*> sLoopuses;
+        pFace->GetUpwardLoopuses( sLoopuses );
+        bool bWhole = sLoopuses.GetSize() > 0;
+        for( ULONG l = 0; bWhole && l < sLoopuses.GetSize(); l++ )
+        {
+            SmTArray<SmEdgeuse*> sEdgeuses;
+            sLoopuses[l]->GetEdgeuses( sEdgeuses );
+            const ULONG n = sEdgeuses.GetSize();
+            std::vector<SmPoint2d> from( n ), to( n );
+            bWhole = n > 0;
+            for( ULONG k = 0; bWhole && k < n; k++ )
+            {
+                SmBSplineCurve* pUV = sEdgeuses[k]->GetUVTrimCurve();
+                if( pUV == NULL && ( sEdgeuses[k]->GetOrCreateUVTrimCurve( pUV ) != SM_SUCCESS || pUV == NULL ) ) { bWhole = false; break; }
+                SmExtent3d sBox;
+                pUV->CalculateBoundingBox( pUV->GetNaturalInterval(), &sBox );
+                sOn.AddPoint2d( SmPoint2d( sBox.GetMin().x, sBox.GetMin().y ) );
+                sOn.AddPoint2d( SmPoint2d( sBox.GetMax().x, sBox.GetMax().y ) );
+                const SmExtent1d sT = pUV->GetNaturalInterval();
+                SmPoint3d a, b;
+                if( pUV->EvaluatePoint( sT.GetMin(), a ) != SM_SUCCESS || pUV->EvaluatePoint( sT.GetMax(), b ) != SM_SUCCESS ) { bWhole = false; break; }
+                const bool bSame = sEdgeuses[k]->GetOrientation() == SM_OT_SAME;
+                from[k] = SmPoint2d( bSame ? a.x : b.x, bSame ? a.y : b.y );
+                to[k] = SmPoint2d( bSame ? b.x : a.x, bSame ? b.y : a.y );
+            }
+            for( ULONG k = 0; bWhole && k < n; k++ )
+            {
+                const SmVector2d g = from[( k + 1 ) % n] - to[k];
+                bWhole = std::fabs( g.x ) < 1e-3 * sSize.x && std::fabs( g.y ) < 1e-3 * sSize.y;
+            }
+        }
+        if( !bWhole || !sOn.IsContainedBy( sAll, 1e-6 * ( sSize.x + sSize.y ) ) || !pSurface->wl_KeepOnly( sOn ) ) continue;
+        SmExtent2d sNow = pFace->GetUVDomain();
+        pFace->GetUVDomain().Intersect( pSurface->GetNaturalUVDomain(), sNow );
+        pFace->SetUVDomain( sNow );
+    }
+}
+
+/*******************************************************************//**
 PURPOSE: Perform a manifold solid volumetric Boolean operation on
    the two breps.  It also performs a general merge operation which
    combines the topology of two breps.
@@ -2550,6 +2626,9 @@ SmStatus SmMerge::ManifoldBoolean
   SmContext *pOtherContext = SM_CONST_CAST(SmContext*,m_vTI.m_pOther->GetContext());
   pBrepContext->SetDoingBoolean (TRUE);
   pOtherContext->SetDoingBoolean(TRUE);
+  // WASMLib: switched off again however this ends. A boolean that failed left it on, and it changes when everything
+  // after it in the same context has its surfaces' caches made.
+  struct wl_DoingBoolean { SmContext *pA, *pB; ~wl_DoingBoolean() { pA->SetDoingBoolean(FALSE); pB->SetDoingBoolean(FALSE); } } sDoing = { pBrepContext, pOtherContext };
 
 #ifdef SM_USE_GLOBAL_CACHE
   // temporarily increase both context's global cache queue lengths using the SmCacheMgr mechanism.
@@ -2659,6 +2738,7 @@ static ULONG lDebugCount = 0 ;
     // Intersect the entities of these two breps, insert intersections into
     // the corresponding topologies and set up the relationships.
     SER(m_vTI.IntersectInsertRelate());
+    wl_OnlyUnderTheFace( m_vTI.m_pBrep, 10000 ); wl_OnlyUnderTheFace( m_vTI.m_pOther, 10000 ); // WASMLib
 
 #ifdef SM_DEBUG_CODE
     // draw Breps with newly intersected and inserted geometry
@@ -3767,7 +3847,7 @@ static ULONG lDebugCount = 0 ;
           ULONG lNumFEs = sFaceEdges.GetSize();
           for(ULONG jjj=0; jjj<lNumFEs; jjj++)
             {
-              SmEdge    * pEdge          = sFaceEdges[0];
+              SmEdge    * pEdge          = sFaceEdges[jjj]; // WASMLib: was [0], so a first edge that wouldn't classify was tried again for every other
               SmZoneTol3d sEdgeZoneTol3d = SmTol::GetZoneTol3d(pEdge) ;
               SER(pEdge->GetCurve()->EvaluatePoint(pEdge->GetInterval().Evaluate(0.45678),sPnt));
 
@@ -4060,6 +4140,113 @@ static ULONG lDebugCount = 0 ;
             { SE_MSG(SM_ERR,_T("confused keep_list or del_list detected and corrected - continuing")) ; }
 
         } // end scope: keepList and delList review and correct section
+
+      // WASMLib: every edge where the bodies cross says which side of it lies in the other body, but each connected patch
+      // of faces took its label from the first such edge met and the others weren't asked. Where a crossing is missing
+      // (the intersector lost it) the patch runs on from one side to the other, and a whole part could go, or a hole
+      // stay shut, with SM_SUCCESS. Now every edge is asked. One that disagrees is settled by a point on the face beside
+      // it, held against the other body: when that point disagrees too, the patch lies on both sides, no label for it can
+      // be right, and the operation fails.
+      if(   (eOperation == SM_BO_UNION || eOperation == SM_BO_DIFFERENCE || eOperation == SM_BO_INTERSECTION)
+         && !m_bImprintAndClassifyFaces)
+        {
+          std::unordered_map<const SmFace*, int> sLabel ; // 1 kept, -1 dropped
+          for(ULONG fi=0; fi<sKeepFaces .GetSize(); fi++) { sLabel[sKeepFaces [fi]] =  1 ; }
+          for(ULONG fi=0; fi<sDelFaces  .GetSize(); fi++) { sLabel[sDelFaces  [fi]] = -1 ; }
+          for(ULONG fi=0; fi<sKeepOFaces.GetSize(); fi++) { sLabel[sKeepOFaces[fi]] =  1 ; }
+          for(ULONG fi=0; fi<sDelOFaces .GetSize(); fi++) { sLabel[sDelOFaces [fi]] = -1 ; }
+
+          // what becomes of a piece of this (iBody 0) or the other (1) body's skin, by whether it's outside the opposite one
+          auto wl_Want = [&](int iBody, SmBoolean bOutside) -> int
+            {
+              const SmBoolean bKeep =   eOperation == SM_BO_UNION        ? bOutside
+                                      : eOperation == SM_BO_INTERSECTION ? !bOutside
+                                      :                                    (iBody == 0 ? bOutside : !bOutside) ;
+              return bKeep ? 1 : -1 ;
+            } ;
+
+          // a point on the edgeuse's face a little way in from the edge: outside the opposite body? FALSE = can't say
+          auto wl_Beside = [&](SmEdgeuse * pEU, SmBrep * pOpposite, SmBoolean & rbOutside) -> SmBoolean
+            {
+              const SmEdge * pE = pEU->GetEdge() ;
+              SmFace       * pF = pEU->GetFace() ;
+              const double dLength = pE->GetCurve()->ApproximateLength(pE->GetInterval(), 5) ;
+              const SmZoneTol3d sFaceTol = SmTol::GetZoneTol3d(pF) ;
+              double dStep = 0.1 * dLength ;
+              for(int iTry=0; iTry<8 && dStep > 20.0*sFaceTol; iTry++, dStep *= 0.4)
+                {
+                  SmPoint3d  sPnt ;
+                  SmVector3d sBinormal ;
+                  if(pEU->EvaluateBinormalStepOff(pE->GetInterval().Evaluate(0.45678), dStep, sPnt, sBinormal) != SM_SUCCESS)
+                    { continue ; }
+                  SmPointClassification sOwn(sFaceTol) ;
+                  if(pF->Point3DClassify(sPnt, sFaceTol, TRUE, sOwn) != SM_SUCCESS || sOwn.GetPointClass() != SM_PC_FACE)
+                    { continue ; }
+                  SmTemporaryChangeValue<SmBoolean> sChange(pOpposite->m_bEditingEnabled, FALSE) ;
+                  SmPointClassification sPC(sFaceTol) ;
+                  if(   pOpposite->Point3DClassify(sPnt, sFaceTol, TRUE, sPC) != SM_SUCCESS
+                     || sPC.GetPointClass() != SM_PC_REGION
+                     || sPC.GetObject() == NULL)
+                    { continue ; }
+                  rbOutside = SM_CAST_PTR(SmRegion, sPC.GetObject())->IsVoid() ;
+                  return TRUE ;
+                }
+              return FALSE ;
+            } ;
+
+          // which side of the crossing edge the other body's faces round it say the face beside it lies: cheap, as nothing
+          // but the edge is looked at. A point on the face is held against the whole of the other body only where that
+          // disagrees with the face's label, or no edge of the face can say.
+          struct wl_Doubt { SmEdgeuse * pEU ; int iBody ; } ;
+          std::unordered_set<const SmFace*> sSettled ; // faces an edge has spoken for
+          std::vector<wl_Doubt> sDoubts ;
+          for(ULONG ei=0; ei<m_vEdges.GetSize(); ei++)
+            {
+              for(int iBody=0; iBody<2; iBody++)
+                {
+                  SmEdge * pMine = iBody == 0 ? m_vEdges[ei]      : m_vOtherEdges[ei] ;
+                  SmEdge * pMate = iBody == 0 ? m_vOtherEdges[ei] : m_vEdges[ei] ;
+                  SmTArray<SmEdgeuse*> sEUs ;
+                  pMine->GetEdgeuses(sEUs) ;
+                  for(ULONG ej=0; ej<sEUs.GetSize(); ej+=2)
+                    {
+                      if(sEUs[ej]->IsShellEdgeuse()) { continue ; }
+                      SmFace * pF = sEUs[ej]->GetFace() ;
+                      const auto sIt = sLabel.find(pF) ;
+                      // (a face that lies on one of the other body's was labelled as a pair with it)
+                      if(sIt == sLabel.end() || (iBody == 0 ? m_vTI.GetOtherMate(pF) : m_vTI.GetBrepMate(pF)) != NULL) { continue ; }
+                      SmEdgeuse * pSectorEU = NULL ;
+                      SmFaceuse * pSectorFU = NULL ;
+                      const SmBoolean bSaid =    pMate->FindRadialSector(sEUs[ej], NULL, SM_OT_SAME, pSectorEU, pSectorFU) == SM_SUCCESS
+                                              && pSectorFU == NULL && pSectorEU != NULL ;
+                      if(bSaid && wl_Want(iBody, pSectorEU->GetShell()->GetRegion()->IsVoid()) == sIt->second)
+                        { sSettled.insert(pF) ; continue ; }
+                      sDoubts.push_back(wl_Doubt{ sEUs[ej], bSaid ? iBody : iBody - 2 }) ;
+                    }
+                }
+            }
+          if(!sDoubts.empty())
+            {
+              // (the lookup trees made while the crossings were being put in don't hold the faces those have made since)
+              SmCacheMgr::DeleteObjectsCache(m_vTI.m_pBrep) ;
+              SmCacheMgr::DeleteObjectsCache(m_vTI.m_pOther) ;
+            }
+          for(const wl_Doubt & rDoubt : sDoubts)
+            {
+              const SmBoolean bSaid = rDoubt.iBody >= 0 ; // an edge says otherwise; if not, none has said anything yet
+              const int       iBody = bSaid ? rDoubt.iBody : rDoubt.iBody + 2 ;
+              SmFace * pF = rDoubt.pEU->GetFace() ;
+              if(!bSaid && sSettled.find(pF) != sSettled.end()) { continue ; }
+              SmBoolean bOutside = FALSE ;
+              if(!wl_Beside(rDoubt.pEU, iBody == 0 ? m_vTI.m_pOther : m_vTI.m_pBrep, bOutside)) { continue ; }
+              sSettled.insert(pF) ;
+              if(wl_Want(iBody, bOutside) != sLabel[pF])
+                {
+                  SE_MSG(SM_ERR, _T("SmMerge::ManifoldBoolean: the crossings of the two bodies don't close")) ;
+                  return SM_ERR ;
+                }
+            }
+        } // end labels held to every crossing edge
 
       // If we are classifying faces, use attributes to label each face.
       // Exit gracefully with input objects intact but with modified topology.

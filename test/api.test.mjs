@@ -191,6 +191,67 @@ check("sweepPath along a free-form curve: the profile stays off the path", near(
 check("sweepPath along a free-form curve: area × length", near(vol(sw3), Math.PI * sInfo.length, 1e-4), `${vol(sw3)} vs ${Math.PI * sInfo.length}`);
 for (const x of [s3, disc3, sw3]) W.destroy(x);
 
+// how much of it there is: exact however loosely it's asked for
+for (const [name, b, v, area] of [
+  ["a cylinder", W.SmApiCreateCylinder([1, 2, 3], 7, 11), Math.PI * 49 * 11, 2 * Math.PI * 7 * 18],
+  ["a ball", W.SmApiCreateSphere([3, -2, 1], 5), 4 / 3 * Math.PI * 125, 100 * Math.PI],
+  ["a ring", W.SmApiCreateTorus([0, 0, 0], 10, 3), 2 * Math.PI ** 2 * 10 * 9, 4 * Math.PI ** 2 * 30],
+]) {
+  check(`volume of ${name}, asked for to a hundredth`, near(W.SmApiBrepComputeVolume(b, 1e-2), v, 1e-7), `${W.SmApiBrepComputeVolume(b, 1e-2)} for ${v}`);
+  check(`area of ${name}`, near(W.SmApiBrepComputeArea(b, 1e-2), area, 1e-7), `${W.SmApiBrepComputeArea(b, 1e-2)} for ${area}`);
+  check(`${name} is sound`, W.soundBrep(b));
+  W.destroy(b);
+}
+
+// is it right? What must become of points on two bodies, worked out before a cut, holds for what the cut gave and not for
+// the part uncut; two blocks that only touch along an edge say so
+{
+  const block = W.SmApiCreateBox([0, 0, 0], 20, 20, 10), tool = W.SmApiCreateCylinder([10, 10, -1], 4, 12);
+  const pts = W.booleanWitness([block], [tool], "cut", 4), uncut = W.SmApiBrepCopy(block), done = W.SmApiBooleanDifference(block, tool);
+  check("witness: the cut holds", pts.length > 0 && W.witnessWrong(done, pts) === 0, String(W.witnessWrong(done, pts)));
+  check("witness: the part uncut doesn't", W.witnessWrong(uncut, pts) > 0);
+  const f = W.brepFaults(done);
+  check("faults: none in a plate with a hole", Object.values(f).every((l) => l.length === 0), JSON.stringify(f));
+  const p = W.SmApiCreateBox([0, 0, 0], 5, 5, 5), q = W.SmApiCreateBox([5, 5, 0], 5, 5, 5), pair = W.SmApiBooleanUnion(p, q);
+  check("faults: two blocks touching along an edge", W.brepFaults(pair).touching.length === 1, JSON.stringify(W.brepFaults(pair)));
+  check("solids: each its own", W.brepSolidFaces(pair).length === 2 && W.brepSolidFaces(done).length === 1);
+  for (const x of [uncut, done, pair]) W.destroy(x);
+}
+// a side all but in line with another's: how far off, and the move that lines them up
+{
+  const p = W.SmApiCreateBox([0, 0, 0], 10, 10, 10), q = W.SmApiCreateBox([10.0004, 2, 2], 5, 5, 5), r = W.SmApiCreateBox([11, 2, 2], 5, 5, 5);
+  const h = W.hairApart(p, q);
+  check("hairApart: four ten-thousandths off, and back", near(h[0], 4e-4, 1e-3) && near(h[1], -4e-4, 1e-3) && h[2] === 0 && h[3] === 0, JSON.stringify(h));
+  check("hairApart: nothing near", W.hairApart(p, r)[0] === 0);
+  check("withoutSlivers: nothing to take out", W.withoutSlivers(p, 2e-5) === null);
+  for (const x of [p, q, r]) W.destroy(x);
+}
+// edges, and curves with their ends moved
+{
+  const p = W.SmApiCreateBox([0, 0, 0], 10, 10, 10), other = W.SmApiCreateBox([0, 0, 0], 1, 1, 1);
+  check("edgeAngles: a box's are square", W.brepEdges(p).every((e) => W.edgeAngles(e, [0.5]).every((a) => near(a, Math.PI / 2, 1e-9))));
+  try { W.copyMapped(p, W.brepEdges(other)); check("copyMapped: an edge of another shape refused", false); }
+  catch (e) { check("copyMapped: an edge of another shape refused, saying so", /of another shape/.test(e.message), e.message); }
+  const c = W.SmApiCreateCurveInterpPoints([[0, 0, 0], [6, 4, 0], [12, -3, 0], [20, 2, 0]], 1), d = W.curveWithEnds(c, [0, 0, 1e-4], [20, 2.0001, 0]);
+  const e = [...W.curveSample(d, [0, 1], false)], per = e.length / 2;
+  check("curveWithEnds: they're where they were asked for", Math.abs(e[2] - 1e-4) < 1e-12 && Math.abs(e[per + 1] - 2.0001) < 1e-12, JSON.stringify(e));
+  check("stepWritable: a box is", W.stepWritable(p));
+  for (const x of [p, other, c, d]) W.destroy(x);
+}
+
+// turned all the way round, a profile with a hole in it: one solid with a hollow running round inside, each face what it is
+{
+  const rect = (r0, r1, z0, z1) => { const c = [[r0, 0, z0], [r1, 0, z0], [r1, 0, z1], [r0, 0, z1]]; return c.map((q, i) => W.SmApiCreateLineSegment(q, c[(i + 1) % 4])); };
+  const profile = [...rect(5, 10, 0, 10), ...rect(7, 8, 4, 6)], turned = W.SmApiCreateRotationalSweep(profile, [0, 0, 0], [0, 0, 1], 360, 0);
+  W.settleRegions(turned, true);
+  const v = Math.PI * (75 * 10 - 15 * 2);
+  check("settleRegions: a ring with a hollow in it is one solid, the hollow empty", W.SmApiBrepMaterialCensus(turned).rlSolidCount === 1 && near(vol(turned), v, 1e-7), `${vol(turned)} for ${v}`);
+  const kinds = W.brepFaces(turned).map((f) => W.faceInfo(f)), radii = kinds.filter((i) => i.kind === "cylinder").map((i) => +i.radius.toFixed(6)).sort((x, y) => x - y);
+  check("faceInfo: what a revolve sweeps is a cylinder where it is one", radii.join() === "5,7,8,10", JSON.stringify(kinds.map((i) => i.kind)));
+  check("its triangles too", near(meshVol(turned), v, 2e-3), String(meshVol(turned)));
+  for (const x of [...profile, turned]) W.destroy(x);
+}
+
 // errors name the call and the status
 try { W.SmApiCreateBox([0, 0, 0], -1, 1, 1); check("a bad call throws", false); }
 catch (e) { check("a bad call throws with the status", /SmApiCreateBox failed: SM_ERR_INVALID_INPUT/.test(e.message), e.message); }

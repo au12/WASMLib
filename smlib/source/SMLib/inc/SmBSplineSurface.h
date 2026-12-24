@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /******************************************************************//**
 * FILE NAME --- SmBSplineSurface.h
@@ -1323,6 +1325,10 @@ public:
                                                                          //      other geom types only support isoptropic scaling
 
     virtual SmStatus TrimWithDomain(SmExtent2d & rTrimDomain);
+
+    // WASMLib: keeps the spans under a domain and some round it, cut at knots that are there: the same surface by the same
+    // parameters with fewer control points, so nobody's notified. Rtn: TRUE = it's smaller, FALSE = left as it was
+    SmBoolean wl_KeepOnly(const SmExtent2d & crUVDomain);
 
 
     // for backward compatibility - define these read/write methods which have moved to SmSurface

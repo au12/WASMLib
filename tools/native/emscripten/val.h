@@ -1,6 +1,6 @@
-// A stand-in for Emscripten's `val` so WASMLib's bindings (bind/build.cpp) build natively: replaying a real call under
-// callgrind or with SMLib's error trace on, outside WebAssembly. Only what the bindings use: a JSON-like value
-// (null, undefined, bool, number, string, array, object), shared by reference as JavaScript's are.
+// A stand-in for Emscripten's `val` so WASMLib's bindings (bind/) build natively: real calls made again outside
+// WebAssembly, under callgrind, with SMLib's error trace on, or under a memory checker. Only what the bindings use: a
+// JSON-like value (null, undefined, bool, number, string, array, object), shared by reference as JavaScript's are.
 #pragma once
 #include <functional>
 #include <map>
@@ -32,6 +32,8 @@ class val {
   static val undefined() { return val(UNDEF); }
   bool isNull() const { return r->k == NUL; }
   bool isUndefined() const { return r->k == UNDEF; }
+  bool isNumber() const { return r->k == NUM; }
+  bool isString() const { return r->k == STR; }
   val operator[](const char* k) const { auto it = r->o.find(k); if (it != r->o.end()) return it->second; if (r->k == ARR && std::string(k) == "length") return val(double(r->a.size())); return val(); }
   val operator[](const std::string& k) const { return (*this)[k.c_str()]; }
   val operator[](unsigned i) const { return i < r->a.size() ? r->a[i] : val(); }
@@ -45,11 +47,17 @@ class val {
     else if constexpr (std::is_same_v<T, std::string>) return r->s;
     else return static_cast<T>(r->k == BOOL ? double(r->b) : r->n);
   }
+  static val global(const char*) { return val(OBJ); }
+  template <class... A> val new_(A&&... args) const { val v(OBJ); (v.o_msg(args), ...); return v; }
+  template <class X> void o_msg(const X& x) { r->o["message"] = val(x); }
+  [[noreturn]] void throw_() const { throw std::runtime_error((*this)["message"].as<std::string>()); }
   template <class R, class... A> R call(const char* name, A&&... args) {
+    if (std::string(name) == "slice") { if constexpr (!std::is_void_v<R>) return R(*this); }
     if (std::string(name) == "push") { (r->a.push_back(val(args)), ...); if constexpr (!std::is_void_v<R>) return R(); else return; }
     throw std::runtime_error(std::string("val shim: no method ") + name);
   }
 };
+template <class T> std::vector<T> convertJSArrayToNumberVector(const val& v) { std::vector<T> out; for (auto& x : v.r->a) out.push_back(x.as<T>()); return out; }
 template <class T> std::vector<T> vecFromJSArray(const val& v) { std::vector<T> out; for (auto& x : v.r->a) out.push_back(x.as<T>()); return out; }
 
 /** JSON text as a val (numbers, strings, true/false/null, arrays, objects) */

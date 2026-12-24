@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /*******************************************************************//**
 * FILE NAME --- SmMapPtrToPtr.h
@@ -18,8 +20,7 @@
 #include <SmObject.h>
 #endif
 
-#include <unordered_map>
-#include <unordered_set>
+#include <WlOrdered.h>
 
 /*******************************************************************/ /**
  PURPOSE: A templated class for maps between pointers of KeyTYPE and ValTYPE.
@@ -39,7 +40,8 @@ private:
   using CRKeyType   = const KeyType&;
   using RValueType  = ValueType&;
   using CRValueType = const ValueType&; // below uses SmAllocator to force memory allocation for maps through same allocators as the rest of the library.
-  using MapType = std::unordered_map<KeyType, ValueType, std::hash<KeyType>, std::equal_to<KeyType>, SmAllocator<std::pair<const KeyType, ValueType>>> ;
+  // WASMLib: gone through in the order things were put in, not by their addresses (WlOrdered.h)
+  using MapType = WlOrderedMap<KeyType, ValueType> ;
 
   MapType* m_pMap; // not a value to avoid warning C4251
 
@@ -109,10 +111,11 @@ private:
   using CRKeyType = const KeyType&;
   using RValueType = ValueType&;
   using CRValueType = const ValueType&;
-  using ValueSetType = std::unordered_set<ValueType>;
+  // WASMLib: gone through in the order things were put in, not by their addresses (WlOrdered.h)
+  using ValueSetType = WlOrderedSet<ValueType>;
   using RValueSetType = ValueSetType&;
   using CRValueSetType = const ValueSetType&; // below uses SmAllocator to force memory allocation for maps through same allocators as the rest of the library.
-  using MapType = std::unordered_map<KeyType, ValueSetType, std::hash<KeyType>, std::equal_to<KeyType>, SmAllocator<std::pair<const KeyType, ValueSetType>>> ;
+  using MapType = WlOrderedMap<KeyType, ValueSetType> ;
 
   MapType* m_pMap; // not a value to avoid warning C4251
 

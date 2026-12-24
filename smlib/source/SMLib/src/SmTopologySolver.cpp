@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmTopologySolver.cpp
@@ -647,6 +649,10 @@ SmStatus SmTLSVertexEdge::SolveIt
 
 } // end SmTLSVertexEdge::SolveIt
 
+// WASMLib: where a line meets a ball, a cylinder, a cone or a ring, worked out rather than searched for (SmSurface.cpp)
+SmBoolean wl_LineMeetsRound(const SmSurface * pSurface, const SmExtent2d & crUVDomain, const SmPoint3d & crPoint,
+                            const SmVector3d & crVector, double dTol, SmSolutionArray & rSolutions) ;
+
 /*******************************************************************//**
 PURPOSE: Do local solve between point and a face(s).
 
@@ -752,16 +758,22 @@ SmBoolean bDebugMe = FALSE;
 #endif // SM_DEBUG_CODE
 
           SmVector3d sLineVec = m_rTopologySolver.m_cpOptVectors[0];
-          SmBoolean  bRayFire = TRUE;
           if (m_rTopologySolver.m_eSolverOperation == SM_SO_3D_SIGNED_DIRECTED_MINIMIZE) 
             {
-              bRayFire = FALSE;
               if (m_bSwapOrder) sLineVec = - sLineVec;
             }
-          SER(pFace->GetSurface()->GlobalLineIntersect(pFace->GetUVDomain(),
-                                                    m_vPoint, sLineVec, NULL, bRayFire,
-                                                    m_rTopologySolver.m_d3dTolerance + pFace->GetTolerance(),
-                                                    sSolutions));
+          // WASMLib: every hit on the surface, not a ray's first (bRayFire): the first may lie where the face has been cut
+          // away, and the hit on the face itself behind it was never seen. SmFace::GlobalLineIntersect has said so since
+          // [B568]; here one point in two hundred of a joined part was judged on the wrong side. Hits behind the start
+          // are passed over below.
+          if(!wl_LineMeetsRound(pFace->GetSurface(), pFace->GetUVDomain(), m_vPoint, sLineVec,
+                                m_rTopologySolver.m_d3dTolerance + pFace->GetTolerance(), sSolutions))
+            {
+              SER(pFace->GetSurface()->GlobalLineIntersect(pFace->GetUVDomain(),
+                                                        m_vPoint, sLineVec, NULL, FALSE,
+                                                        m_rTopologySolver.m_d3dTolerance + pFace->GetTolerance(),
+                                                        sSolutions));
+            }
 
           for (ULONG i=0; i<sSolutions.GetSize(); i++) 
             {

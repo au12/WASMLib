@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmSurfOfRevolution.cpp
@@ -11,6 +13,7 @@
 #include "StdAfx.h"
 
 #include <SmSurfOfRevolution.h>
+#include <SmTorus.h>
 #include <SmSTEPSurface.h>
 #include <SmCone.h>
 #include <SmLine.h>
@@ -3128,6 +3131,67 @@ SmBoolean bDebugMe = FALSE ;
 } // end SmSurfOfRevolution::GlobalSurfaceIntersect
 
 /*******************************************************************//**
+PURPOSE: WASMLib: the figure of eight a plane cuts a whole ring in when it stands as far from the ring's axis as the
+         ring's inside does: two loops that meet in a corner, where the plane touches the ring. Each comes as two
+         curves, from the middle out and back, so that the middle is a vertex.
+
+NOTES:   With d = R - r the loops are y = +-sqrt(2r) cos(a/2) sqrt(R + r cos(a) + d), z = r sin(a), a from -180 to 180
+         degrees: smooth all the way, corner to corner. No curves when it isn't that case.
+***********************************************************************/
+static SmStatus wl_FigureOfEight
+  (const SmContext            & crContext,    // in :
+   const SmSurfOfRevolution   & crSurface,    // in : only a whole ring will do
+   const SmVector3d           & crNormal,     // in : the plane's
+   double                       dDist,        // in : how far along it the plane is from the axis
+   double                       dTol,         // in : how near to the ring's inside counts
+   SmTArray<SmBSplineCurve *> & rCurves)      // out: four curves, or none
+{
+  rCurves.ReSet() ;
+  if(crSurface.GetType() != SmTorus_TYPE) { return SM_SUCCESS ; }
+  SmAxis2Placement sPl ;
+  double R, r ;
+  if(((const SmTorus &)crSurface).GetCanonical(sPl, R, r) != SM_SUCCESS) { return SM_SUCCESS ; }
+  const double d = R - r ;
+  if(!(r > 0.0) || !(d > 100.0*dTol) || smos_Fabs(smos_Fabs(dDist) - d) > dTol) { return SM_SUCCESS ; }
+  const SmExtent2d sDomain = crSurface.GetSTEPUVDomain() ;
+  if(   sDomain.GetMax().x - sDomain.GetMin().x < 359.999
+     || !crSurface.IsClosed(crSurface.GetNaturalUVDomain(), SM_SP_U)
+     || !crSurface.IsClosed(crSurface.GetNaturalUVDomain(), SM_SP_V))
+    { return SM_SUCCESS ; }
+
+  SmVector3d sN = crNormal, sZ = sPl.GetZAxis() ;
+  sN.Unitize() ;
+  sZ.Unitize() ;
+  const SmVector3d sE = sZ * sN ;
+  const SmPoint3d  sO = sPl.GetOrigin() + dDist * sN ;
+  const int iSteps = 80 ;
+  for(int iSide=-1; iSide<=1; iSide+=2)
+    {
+      for(int iHalf=0; iHalf<2; iHalf++)
+        {
+          SmTArray<SmPoint3d> sPoints ;
+          SmTArray<double>    sParams ;
+          SmVector3d          sEnds[2] ;
+          for(int i=0; i<=iSteps; i++)
+            {
+              const double a = SM_PI * (iHalf - 1 + (double)i / iSteps) ;
+              const double dHalfCos = (i == 0 && iHalf == 0) || (i == iSteps && iHalf == 1) ? 0.0 : cos(0.5*a) ;
+              const double w = sqrt(R + r*cos(a) + d), k = iSide * sqrt(2.0*r) ;
+              sPoints.Add(sO + (k * dHalfCos * w) * sE + (r * sin(a)) * sZ) ;
+              sParams.Add((double)i / iSteps) ;
+              if(i == 0 || i == iSteps)
+                { sEnds[i == 0 ? 0 : 1] = SM_PI * ((k * (-0.5*sin(0.5*a)*w - 0.5*dHalfCos*r*sin(a)/w)) * sE + (r * cos(a)) * sZ) ; }
+            }
+          SmBSplineCurve * pCurve = NULL ;
+          SER(SmBSplineCurve::InterpolatePoints(crContext, sPoints, &sParams, 3, &sEnds[0], &sEnds[1], FALSE, SM_IT_CHORDLENGTH, pCurve)) ;
+          NER(pCurve) ;
+          rCurves.Add(pCurve) ;
+        }
+    }
+  return SM_SUCCESS ;
+}
+
+/*******************************************************************//**
 PURPOSE: Find intersection curve (line) of this with other plane
 
 NOTES:
@@ -3227,6 +3291,31 @@ static ULONG lDebugCount = 0 ;
       double     dDistPlaneToCenter = sVecBetween.Dot(sPlaneNormal);
       if (smos_Fabs(dDistPlaneToCenter) > dTol)
         {
+          // WASMLib: where the plane just reaches the inside of a ring it cuts it in a figure of eight, which the general
+          // intersection can't follow through its middle
+          SmTArray<SmBSplineCurve *> sEight ;
+          SER(wl_FigureOfEight(crContext, *this, sPlaneNormal, -dDistPlaneToCenter, smos_Max(dTol, 1e-6), sEight)) ;
+          if(sEight.GetSize() > 0)
+            {
+              for(ii=0; ii<sEight.GetSize(); ii++)
+                {
+                  SmObjDelete sCleanCrv(sEight[ii]) ;
+                  SmTArray<SmCurve *> s3dCurves ;
+                  crPlane.TrimCurveToPlaneDomain(crOtherUVDomain, *sEight[ii], dTol, s3dCurves) ;
+                  SmObjsDelete<SmCurve *> sCleanArray ;
+                  if(pOpt3DCurves == NULL) { sCleanArray.SetArray(&s3dCurves) ; }
+                  for(jj=0; jj<s3dCurves.GetSize(); jj++)
+                    {
+                      if(pOpt3DCurves)         { pOpt3DCurves        ->Add(s3dCurves[jj]) ; }
+                      if(pOptSurface1UVCurves) { pOptSurface1UVCurves->Add(NULL) ; }
+                      if(pOptSurface2UVCurves) { pOptSurface2UVCurves->Add(NULL) ; }
+                      if(pOptCurveTypes)       { pOptCurveTypes      ->Add(SM_TC_CROSSING) ; }
+                      if(pOptDeviations)       { pOptDeviations      ->Add(0.0) ; }
+                    }
+                }
+              return SM_SUCCESS ;
+            }
+
           // RevolutionAxis not coincident with Plane
           //  requires general intersection
           rbNeedsMoreIntersections = TRUE;

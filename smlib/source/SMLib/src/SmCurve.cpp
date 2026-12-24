@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmCurve.cpp
@@ -78,6 +80,11 @@ SmStatus SmCurveEval::Eval(SmBoolean bNonZeroTangents)
 
 // end SmCurveEval implementation.
 
+
+// WASMLib: does a stretch reach to where the search ends? Told to the last digit (1e-16 apart where an edge starts at a knot of its curve), neither it nor
+// the one beside it, that has no length there and is left out, was the last: what was nearest at that end was given up, as better to be had next door
+static inline SmBoolean wl_Reaches(double dA, double dB)  // TRUE = dA <= dB, or as good as
+  { return dA <= dB || SM_ARE_SAME(dA, dB) ; }
 
 /*******************************************************************//***
 PURPOSE: Local routine to refine the results of a curve/curve intersection.
@@ -4504,6 +4511,9 @@ public:
                                             //                    m_cpOptVectors[1] = viee plane unit-normal
                                             //                    m_cpOptVectors[2] = eye point
 
+    ULONG              m_lWatch;            // WASMLib: how many solutions there may be before they're looked at again (LocalSolve)
+    ULONG              m_lSolves;           // WASMLib: how many pairs of pieces have been looked at
+
     SmCCIGlobalSolver(SmTree           * pCurve1Tree,
                       SmTree           * pCurve2Tree,
                       const SmExtent1d & crInterval1,
@@ -4538,7 +4548,9 @@ SmCCIGlobalSolver::SmCCIGlobalSolver
   m_crInterval1(crInterval1),
   m_crInterval2(crInterval2),
   m_bDoProjection(bDoProjection),
-  m_eProjectionType(eProjectionType)
+  m_eProjectionType(eProjectionType),
+  m_lWatch(4096), // WASMLib
+  m_lSolves(0)    // WASMLib
 {
   m_bSelfIntersection = (pCurve1Tree == pCurve2Tree) ? TRUE : FALSE ;
 
@@ -4655,9 +4667,13 @@ static SmStatus sm_FilterSolution
   // If we have an inexact answer see if it lies on a boundary
 
   // Get Solution CurvePoints and CurveTangents
-  SmVector3d sPV1[2], sPV2[2];
+  // WASMLib: with room for the second derivative. sm_UnitizeTangent goes by it where the first is nothing, and read past the
+  // end of these for it
+  SmVector3d sPV1[3], sPV2[3];
   SER(crCurve1.Evaluate(crSolution.m_vStart[0],1,TRUE,sPV1, TRUE));   // nonZeroTangent values
   SER(crCurve2.Evaluate(crSolution.m_vStart[1],1,TRUE,sPV2, TRUE));   // nonZeroTangent values
+  if(sPV1[1].Length() <= SM_EFF_ZERO) { SER(crCurve1.Evaluate(crSolution.m_vStart[0],2,TRUE,sPV1, TRUE)); }
+  if(sPV2[1].Length() <= SM_EFF_ZERO) { SER(crCurve2.Evaluate(crSolution.m_vStart[1],2,TRUE,sPV2, TRUE)); }
 
   // keep answers good to ScaledZero.  [tol value: 080704]
   // dScaledZero needs to be sensitive to parameter values [B628]
@@ -4888,6 +4904,19 @@ SmStatus SmCCIGlobalSolver::LocalSolve
 {
   // init output
   rbNeedsMoreSubdivision = FALSE;
+
+  // WASMLib: two curves that run along one another a hair further apart than the tolerance, now nearer now further, touch at
+  //          every ripple and nowhere can be ruled out: a quarter of a million pairs of pieces were looked at along 34 mm, and
+  //          fifteen thousand crossings found, over two and a half minutes, for an answer nobody can use. The most a sound
+  //          search has been seen to take is 16,000, with 422 found (stretches that lie together are ranges, and don't count).
+  if (++m_lSolves > 60000) { SER(SM_ERR); }
+  if (m_pSolutions->GetSize() > m_lWatch)
+    {
+      ULONG lSingles = 0, lCount = m_pSolutions->GetSize();
+      for (ULONG lSol=0; lSol<lCount; lSol++) { if ((*m_pSolutions)[lSol].m_eSolutionType == SM_ST_SINGLE_VALUE) { lSingles++; } }
+      if (lSingles > 4096) { SER(SM_ERR); }
+      m_lWatch = lCount + 1024;
+    }
 
   // locals
   SmTreeNode    * pCurveNode1   = apBranch[0];
@@ -8582,8 +8611,8 @@ static constexpr SmBoolean  bDebugMe = FALSE;
   aeConts2[1] = pBezSpan2->m_aeConts[1];
 
   // set node1 Interval ends that extend beyond the processing intervals to discontinuous
-  if (sIvl1.GetMin() <= m_crInterval1.GetMin()) { aeConts1[0] = SM_CT_DISCONTINUOUS; }
-  if (sIvl1.GetMax() >= m_crInterval1.GetMax()) { aeConts1[1] = SM_CT_DISCONTINUOUS; }
+  if (wl_Reaches(sIvl1.GetMin(), m_crInterval1.GetMin())) { aeConts1[0] = SM_CT_DISCONTINUOUS; }
+  if (wl_Reaches(m_crInterval1.GetMax(), sIvl1.GetMax())) { aeConts1[1] = SM_CT_DISCONTINUOUS; }
 
   // clip node1 interval to curve1 process interval - quit for zero length intervals
   if (!sIvl1.IsContainedBy(m_crInterval1, SM_EFF_ZERO))
@@ -8593,8 +8622,8 @@ static constexpr SmBoolean  bDebugMe = FALSE;
     } // end not node not completely contained in curve interval check
 
   // set node2 Interval ends that extend beyond the processing intervals to discontinuous
-  if (sIvl2.GetMin() <= m_crInterval2.GetMin()) { aeConts2[0] = SM_CT_DISCONTINUOUS; }
-  if (sIvl2.GetMax() >= m_crInterval2.GetMax()) { aeConts2[1] = SM_CT_DISCONTINUOUS;}
+  if (wl_Reaches(sIvl2.GetMin(), m_crInterval2.GetMin())) { aeConts2[0] = SM_CT_DISCONTINUOUS; }
+  if (wl_Reaches(m_crInterval2.GetMax(), sIvl2.GetMax())) { aeConts2[1] = SM_CT_DISCONTINUOUS;}
 
   // clip node2 interval to curve2 process interval - quit for zero length intervals
   if (!sIvl2.IsContainedBy(m_crInterval2, SM_EFF_ZERO))
@@ -10944,6 +10973,40 @@ SmBoolean SmCPGlobalSolver::BranchMayContainAnswers
 } // end SmCPGlobalSolver::BranchMayContainAnswers
 
 /*******************************************************************//***
+WASMLib: PURPOSE: the point nearest to (or farthest from) another on a stretch
+  of a curve, by closing in on it.
+
+NOTES: Thirty-three places along the stretch, then the best one's neighbours
+  brought together (golden section). Slower than Newton's way and good to
+  about the square root of the machine's accuracy along the curve, but it
+  can't miss.
+************************************************************************/
+static SmBoolean wl_ExtremeOnStretch
+  (const SmCurve    & crCurve,      // in : the curve
+   const SmExtent1d & crInterval,   // in : the stretch of it
+   const SmPoint3d  & crPoint,      // in : the other point
+   SmBoolean          bFarthest,    // in : TRUE = the farthest, FALSE = the nearest
+   SmSolution       & rSolution)    // out: where, and how far
+{
+  const double dSign = bFarthest ? -1.0 : 1.0, t0 = crInterval.GetMin(), dStep = (crInterval.GetMax()-t0)/32.0;
+  const auto far = [&]( double t, double & rd ) { SmPoint3d q; if (crCurve.EvaluatePoint(t,q) != SM_SUCCESS) return false; rd = dSign*(q-crPoint).Length(); return true; };
+  int iBest = -1; double dBest = SM_BIG_DOUBLE, d = 0.0;
+  for (int i=0; i<=32; ++i) { if (!far(i == 32 ? crInterval.GetMax() : t0+i*dStep,d)) return FALSE; if (d < dBest) { dBest = d; iBest = i; } }
+  double a = smos_Max(t0,t0+(iBest-1)*dStep), b = smos_Min(crInterval.GetMax(),t0+(iBest+1)*dStep), t = iBest == 32 ? crInterval.GetMax() : t0+iBest*dStep;
+  const double g = 0.6180339887498949; double p = b-g*(b-a), q = a+g*(b-a), dp = 0.0, dq = 0.0;
+  if (!far(p,dp) || !far(q,dq)) return FALSE;
+  for (int i=0; i<60 && b-a > 1e-12*(1.0+smos_Fabs(a)); ++i) {
+    if (dp <= dq) { b = q; q = p; dq = dp; p = b-g*(b-a); if (!far(p,dp)) return FALSE; }
+    else          { a = p; p = q; dp = dq; q = a+g*(b-a); if (!far(q,dq)) return FALSE; }
+    if (smos_Min(dp,dq) < dBest) { dBest = smos_Min(dp,dq); t = dp <= dq ? p : q; }
+  }
+  rSolution.m_eSolutionType = SM_ST_SINGLE_VALUE;
+  rSolution.m_vStart[0] = t;
+  rSolution.m_vStart.m_dSolutionValue = dSign*dBest;
+  return TRUE;
+}
+
+/*******************************************************************//***
 PURPOSE: Curve/Point Local Solve
 
 NOTES:
@@ -10978,8 +11041,8 @@ SmStatus SmCPGlobalSolver::LocalSolve
   if (sBezIvl.AreDisjoint(m_crInterval)) { return SM_SUCCESS; }
 
   // when BezierInterval extends beyond TotalProblemInterval - mark this range ends as discontinuous
-  if (sBezIvl.GetMin() <= m_crInterval.GetMin()) { aeConts[0] = SM_CT_DISCONTINUOUS; }
-  if (sBezIvl.GetMax() >= m_crInterval.GetMax()) { aeConts[1] = SM_CT_DISCONTINUOUS; }
+  if (wl_Reaches(sBezIvl.GetMin(), m_crInterval.GetMin())) { aeConts[0] = SM_CT_DISCONTINUOUS; }
+  if (wl_Reaches(m_crInterval.GetMax(), sBezIvl.GetMax())) { aeConts[1] = SM_CT_DISCONTINUOUS; }
 
   // trim sBezIvl to m_crInterval
   if (!sBezIvl.IsContainedBy(m_crInterval, SM_EFF_ZERO))
@@ -11353,7 +11416,15 @@ static constexpr SmBoolean  bDebugMe = FALSE;
         {
           if (m_eSolverOperation == SM_SO_NORMALIZE) 
             { continue ; }
-          return SM_SUCCESS;
+          // WASMLib: a stretch always has a nearest point, and a farthest: where the solver doesn't get there (a curve that
+          // runs almost round the test point is as near everywhere, as near as the solver can tell) it's closed in on. It
+          // was left out, and with it the only answer there was (a round of 7.5 mm on a mitred edge was refused for it).
+          if (   (   eLocalSolverOp != SM_SO_MINIMIZE
+                  && eLocalSolverOp != SM_SO_MAXIMIZE)
+              || !wl_ExtremeOnStretch(*pCurve,sBezIvl,sTestPnt,eLocalSolverOp == SM_SO_MAXIMIZE,sSolution))
+            { return SM_SUCCESS; }
+          bFoundSolution = TRUE;
+          lNumGuesses    = 1;
         }
 
       // skip same answers from different guesses

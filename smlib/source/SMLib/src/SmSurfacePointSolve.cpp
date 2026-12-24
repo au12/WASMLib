@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmSurfacePointSolve.cpp
@@ -27,6 +29,7 @@
 #include <SmOffsetSurface.h>
 #include <SmSurfaceCache.h>
 #include <SmIsoCurve.h>
+#include <vector>
 
 
 /*******************************************************************//**
@@ -102,6 +105,27 @@ class SmSurfacePointSolver
 ***********************************************************************/
 
 /*******************************************************************//**
+PURPOSE: WASMLib: what FindPolygonTriangleGuess() wants to know of a control net that has nothing to do with the point asked about
+
+NOTES:
+   Worked out once for a net and kept for the next point: a thread's flank has 20,000 control points, and every point dropped
+   on it (some hundreds, to cut its edges up for one mesh) went over all of them, two triangles and a look at the angles for
+   each. The last few nets are kept, each with a copy of its numbers, so that one that has changed is known for another.
+     rPt    : the control points themselves (divided by their weights)
+     rReach : for each cell [ii,jj]..[ii+1,jj+1], how far its other corners are from the first: nothing on its two triangles
+              is nearer to a point than the first corner's distance less that. -1: no cell (the last row and column)
+***********************************************************************/
+struct wl_Net
+{
+  ULONG lNumU = 0, lNumV = 0;
+  SmBoolean bRational = FALSE, bSuspicious = FALSE;
+  double dAveDist = 0;
+  std::vector<double> aRaw, aPt, aReach, aDist2;   // aDist2: how far each control point is from the point asked about last (squared)
+  double dLeast2 = 0;                              // the least of those
+  unsigned long long lUsed = 0;
+};
+
+/*******************************************************************//**
 PURPOSE: A class to solve global surface-point operations.
 
 NOTES: This class is just a container for the global-solve methods.
@@ -112,6 +136,7 @@ class SmSurfPtGlobalSolver : public SmSurfacePointSolver
   // Other info:
   SmBoolean m_bClosedInU; // Expensive to calculate, so do it once up front.
   SmBoolean m_bClosedInV;
+  struct wl_Net * m_pNet = NULL; // WASMLib: the control net, each point's distance from m_sTestPt worked out (once FindPolygonTriangleGuess has)
 
  public:
   // Constructor:
@@ -852,11 +877,17 @@ SmStatus SmSurfPtGlobalSolver::FindPolygonGuess
   double *pThisCPt = NULL;
   SmPoint3d sThisPt;
 
+  // (WASMLib: those further off than the nearest, which FindPolygonTriangleGuess has just worked out, change nothing here)
+  const double * pDist2 = m_pNet && m_pNet->aDist2.size() == size_t(lNumU) * lNumV ? m_pNet->aDist2.data() : NULL;
+  double dNear2 = SM_BIG_DOUBLE;
+  if ( pDist2 ) { const double d = sm_sqrt( m_pNet->dLeast2 ); dNear2 = ( d + 1e-6 * ( 1 + d ) ) * ( d + 1e-6 * ( 1 + d ) ); }
+
   // for every control Point in the ControlPointMesh
   for ( ii=0; ii<lNumU; ii++ )
     {
       for ( jj=0; jj<lNumV; jj++ )
         {
+          if ( pDist2 && pDist2[size_t(ii) * lNumV + jj] > dNear2 ) { continue; }
           pThisCPt = pCPts + 4 * ( ii * lNumV + jj );
 
           sThisPt.Set( pThisCPt[0], pThisCPt[1], pThisCPt[2] );
@@ -1271,6 +1302,50 @@ static SmBoolean WellBehavedControlNet
 } // end WellBehavedControlNet
 
 
+/** WASMLib: that of a net, worked out or found among the last few */
+static wl_Net & wl_NetOf( const double * pCPts, ULONG lNumU, ULONG lNumV, SmBoolean bRational )
+{
+  static thread_local wl_Net s_aNets[6];
+  static thread_local unsigned long long s_lCount = 0;
+  const size_t n = size_t(lNumU) * lNumV;
+  wl_Net * pOld = s_aNets;
+  for ( wl_Net & rNet : s_aNets )
+    {
+      if ( rNet.lUsed < pOld->lUsed ) { pOld = &rNet; }
+      if ( rNet.lNumU != lNumU || rNet.lNumV != lNumV || rNet.bRational != bRational || rNet.aRaw.size() != 4 * n ) { continue; }
+      size_t k = 0;
+      while ( k < 4 * n && rNet.aRaw[k] == pCPts[k] ) { k++; }
+      if ( k == 4 * n ) { rNet.lUsed = ++s_lCount; return rNet; }
+    }
+
+  wl_Net & rNet = *pOld;
+  rNet.lUsed = ++s_lCount;
+  rNet.lNumU = lNumU; rNet.lNumV = lNumV; rNet.bRational = bRational; rNet.bSuspicious = bRational;
+  rNet.aRaw.assign( pCPts, pCPts + 4 * n );
+  rNet.aPt.resize( 3 * n ); rNet.aReach.assign( n, -1.0 ); rNet.aDist2.resize( n );
+  double dAccumDist = 0;
+  ULONG lDistCount = 0;
+  const auto pt = [&]( ULONG ii, ULONG jj ) { const double * p = pCPts + 4 * ( ii * lNumV + jj ); SmPoint3d s( p[0], p[1], p[2] ); if ( bRational ) { s /= p[3]; } return s; };
+  for ( ULONG ii=0; ii<lNumU; ii++ )
+    {
+      for ( ULONG jj=0; jj<lNumV; jj++ )
+        {
+          if ( ! rNet.bSuspicious && ! WellBehavedControlNet( pt(ii,jj), pCPts, bRational, ii, jj, lNumU, lNumV ) )
+            { rNet.bSuspicious = TRUE; }
+          const SmPoint3d sPt0 = pt(ii,jj);
+          const size_t k = size_t(ii) * lNumV + jj;
+          rNet.aPt[3*k] = sPt0.x; rNet.aPt[3*k+1] = sPt0.y; rNet.aPt[3*k+2] = sPt0.z;
+          if ( ii > 0 ) { dAccumDist += sPt0.DistanceBetween( pt(ii-1,jj) ); lDistCount++; }
+          if ( jj > 0 ) { dAccumDist += sPt0.DistanceBetween( pt(ii,jj-1) ); lDistCount++; }
+          if ( ii < lNumU-1 && jj < lNumV-1 )
+            { rNet.aReach[k] = smos_Max( sPt0.DistanceBetween( pt(ii+1,jj) ), smos_Max( sPt0.DistanceBetween( pt(ii,jj+1) ), sPt0.DistanceBetween( pt(ii+1,jj+1) ) ) ); }
+        }
+    }
+  rNet.dAveDist = dAccumDist / lDistCount;
+  return rNet;
+
+} // end wl_NetOf
+
 /*******************************************************************//**
 PURPOSE: Find a guess for global surface-point solving
             using the control net.
@@ -1337,8 +1412,50 @@ SmStatus SmSurfPtGlobalSolver::FindPolygonTriangleGuess
     { dBestDist = -dBestDist; }
 
 
+  // WASMLib: the nearest of the net's triangles, as below, but only those looked at that can be nearer than the nearest
+  // control point is (which is a corner of some of them): the same cell, found in a fiftieth of the time on a big net
+  const SmBoolean bQuick = m_eSolverOp != SM_SO_MAXIMIZE && m_eSolverOp != SM_SO_3D_SIGNED_DIRECTED_MAXIMIZE && lNumU > 1 && lNumV > 1 && lNumU * lNumV > 40;
+  if ( bQuick )
+    {
+      wl_Net & rNet = wl_NetOf( pCPts, lNumU, lNumV, bRational );
+      const size_t n = size_t(lNumU) * lNumV;
+      const double * p = rNet.aPt.data(), * pReach = rNet.aReach.data();
+      double * pD2 = rNet.aDist2.data(), dLeast2 = SM_BIG_DOUBLE;
+      const double x = m_sTestPt.x, y = m_sTestPt.y, z = m_sTestPt.z;
+      for ( size_t k=0; k<n; k++ )
+        {
+          const double dx = p[3*k] - x, dy = p[3*k+1] - y, dz = p[3*k+2] - z;
+          pD2[k] = dx * dx + dy * dy + dz * dz;
+          if ( pD2[k] < dLeast2 ) { dLeast2 = pD2[k]; }
+        }
+      rNet.dLeast2 = dLeast2;
+      m_pNet = &rNet;
+      const double dLeast = sm_sqrt( dLeast2 ) * ( 1 + 1e-9 );
+      for ( ii=0; ii<lNumU-1; ii++ )
+        {
+          for ( jj=0; jj<lNumV-1; jj++ )
+            {
+              const size_t k = size_t(ii) * lNumV + jj;
+              const double dFar = dLeast + pReach[k] * ( 1 + 1e-9 );
+              if ( pD2[k] > dFar * dFar ) { continue; }
+              dThisDist = GetTrianglesDist( m_sTestPt, pCPts, bRational, ii, jj, lNumU, lNumV, dThisLocalU, dThisLocalV );
+              if ( dThisDist < dBestDist )
+                {
+                  dBestDist   = dThisDist;
+                  rlBestIdxU  = ii;
+                  rlBestIdxV  = jj;
+                  dBestLocalU = dThisLocalU;
+                  dBestLocalV = dThisLocalV;
+                }
+            }
+        }
+      rbSuspicious = rNet.bSuspicious;
+      dAccumDist   = rNet.dAveDist;
+      lDistCount   = 1;
+    }
+
   // for every grid point
-  for ( ii=0; ii<lNumU; ii++ )
+  for ( ii=0; !bQuick && ii<lNumU; ii++ )
     {
       for ( jj=0; jj<lNumV; jj++ )
         {

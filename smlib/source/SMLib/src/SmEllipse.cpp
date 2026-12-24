@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmEllipse.cpp
@@ -3382,6 +3384,24 @@ SmBoolean bDebugMe=FALSE;
   // These checks work from the SmEllipse analytic representation.
   // Therefore, the other curve must actually be an SmEllipse.
   SmEllipse *pOtherEll = SM_CAST_PTR( SmEllipse, pOtherCurve );
+
+  // WASMLib: an arc held as a spline is one as well. Joined to one that wasn't, it was refused, and a circle put together from
+  // three arcs kept a corner where there is none.
+  SmCurve *pMade = NULL;
+  if ( pOtherEll == NULL && pOtherCurve != NULL
+       && pOtherCurve->CreateAnalyticCurve( *GetContext(), pOtherCurve->GetNaturalInterval(), pMade ) == SM_SUCCESS && pMade != NULL )
+    {
+      pOtherEll = SM_CAST_PTR( SmEllipse, pMade );
+      if ( pOtherEll != NULL )
+        {
+          // (which of its ends is which, should it run the other way)
+          SmPoint3d sWas0, sWas1, sNow0, sNow1;
+          pOtherCurve->GetEnds( sWas0, sWas1 );
+          pOtherEll  ->GetEnds( sNow0, sNow1 );
+          if ( sWas0.DistanceBetween( sNow0 ) > sWas0.DistanceBetween( sNow1 ) ) { lJoinEndOther = 1 - lJoinEndOther; }
+        }
+    }
+  SmObjDelete sCleanMade( pMade );
   if ( pOtherEll == NULL )
     { return SM_ERR; }
 

@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /**********************************************************************//**
 * FILE NAME --- SmBSplineSurfaceNLib.cpp 
@@ -2946,6 +2948,10 @@ static SmStatus sm_CreateNonRationalCurve
                                          dDeviation,  // out: MaxDist(DropPt->SrfNormalLine, 3dCurvePt), Quality Measure: expected to be close to 0.0
                                          sUVCurves));
           SM_ASSERT(sUVCurves.GetSize() == 1);
+          // WASMLib: the drop can come back with nothing (a curve off the surface it should lie on), or in pieces: 
+          //          the first was taken unseen. Nothing is an error, and the pieces not used are freed.
+          if(sUVCurves.GetSize() == 0) { delete pNewCurve; SER(SM_ERR); }
+          for(ULONG lPiece=1; lPiece<sUVCurves.GetSize(); lPiece++) { delete sUVCurves[lPiece]; }
           pNewUVTrimCurve = sUVCurves[0];
         }
     } // end rational curve branch
@@ -7722,6 +7728,75 @@ SmBoolean bDebugMe = FALSE ;
   return SM_SUCCESS;
 
 } // end SmBSplineSurface::TrimWithDomain
+ 
+/*******************************************************************//**
+PURPOSE: WASMLib: Keep the spans under a domain, and some round it, and let go of the rest of the surface
+
+NOTES: What's cut off is cut at knots that are there already, so nothing is refitted: the same surface by the same parameters, to
+   the last digit or two (which is looked at). A quarter as many spans again as lie under the domain are left on each side of it,
+   and two more: a fillet or an offset may run on past a face's edge. Left alone when less than two fifths would go.
+***********************************************************************/
+SmBoolean SmBSplineSurface::wl_KeepOnly
+  (const SmExtent2d & crUVDomain)  // in : what has to stay
+{
+  const SmExtent2d sAll = GetNaturalUVDomain();
+  double adCut[2][2];
+  double dShare = 1.0;
+  for (int d=0; d<2; d++)
+    {
+      SmTArray<double> sKnots;
+      GetKnots(d == 0 ? SM_SP_U : SM_SP_V, sKnots);
+      const int n = (int)sKnots.GetSize();
+      if (n < 2) { return FALSE; }
+      const double dMin = d == 0 ? crUVDomain.GetMin().x : crUVDomain.GetMin().y;
+      const double dMax = d == 0 ? crUVDomain.GetMax().x : crUVDomain.GetMax().y;
+      int i0 = 0, i1 = n - 1;
+      while (i0 + 1 < n && sKnots[i0+1] <= dMin) { i0++; }
+      while (i1 > 0 && sKnots[i1-1] >= dMax) { i1--; }
+      if (i1 <= i0) { return FALSE; }
+      const int lMore = 2 + (i1 - i0) / 4;
+      i0 = smos_Max(0, i0 - lMore);
+      i1 = smos_Min(n - 1, i1 + lMore);
+      // (knots next to nothing apart are taken for one another when a patch is cut out)
+      const double dClose = 1e-7 * (1.0 + sKnots[n-1] - sKnots[0]);
+      while (i0 > 0 && (sKnots[i0] - sKnots[i0-1] < dClose || sKnots[i0+1] - sKnots[i0] < dClose)) { i0--; }
+      while (i1 < n-1 && (sKnots[i1] - sKnots[i1-1] < dClose || sKnots[i1+1] - sKnots[i1] < dClose)) { i1++; }
+      adCut[d][0] = sKnots[i0];
+      adCut[d][1] = sKnots[i1];
+      dShare *= double(i1 - i0) / (n - 1);
+    }
+  if (dShare > 0.6) { return FALSE; }
+
+  NL_STACKS nlStacks;
+  SmNLibStackHandler sSH(&nlStacks);
+  NL_SURFACE sPatch;
+  N_SrfInitArrays(&sPatch);
+  NL_SURFACE * pWhole = GetOrCreateGwNurbPointer();
+  if (   pWhole == NULL
+      || N_SrfExtractPatch(pWhole, adCut[0][0], adCut[0][1], adCut[1][0], adCut[1][1], &sPatch, &nlStacks, &nlStacks) != NL_NO)
+    { return FALSE; }
+  SmBSplineSurface * pPatch = new (*GetContext()) SmBSplineSurface((gw_SURFACE *)&sPatch);
+  SmObjDelete sClean(pPatch);
+
+  // the same surface?
+  const double dSame = 1e-10 * (1.0 + smos_Fabs(adCut[0][0]));
+  for (int i=0; i<5; i++)
+    {
+      for (int j=0; j<5; j++)
+        {
+          const SmPoint2d sUV(adCut[0][0] + (adCut[0][1] - adCut[0][0]) * (0.01 + 0.245 * i), adCut[1][0] + (adCut[1][1] - adCut[1][0]) * (0.01 + 0.245 * j));
+          SmPoint3d sP, sQ;
+          if (   EvaluatePoint(sUV, sP) != SM_SUCCESS || pPatch->EvaluatePoint(sUV, sQ) != SM_SUCCESS
+              || ! sP.CloserThan(1e-9 * (1.0 + sP.GetMaxDimension()) + dSame, sQ))
+            { return FALSE; }
+        }
+    }
+
+  SwapNurbPointers(pPatch);
+  SmCacheMgr::DeleteObjectsCache(this);
+  return TRUE;
+
+} // end SmBSplineSurface::wl_KeepOnly
  
 /*******************************************************************//**
 PURPOSE: Output polygons for a surface to the given call back function.

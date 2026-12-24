@@ -6416,7 +6416,9 @@ SmBoolean bDebugMe = FALSE ;
                                                                  //      FALSE = use internal heuristics to decide when to merge and when to insert
                                                                  //      default:[FALSE]
             bForceInsertion = FALSE ;
-            if (!bInsertionMade) SER(SM_ERR);
+            // WASMLib: (put together with an end it turned out to be at, not put in: this step looks with the tolerance of the
+            //   thing the curve lies on, FindInterval above with that of the point. Nothing is lost, as when FindInterval says
+            //   so itself, and the check below lines the two up; it was an error, and whole booleans were refused over it)
 
           } // end ThisCurve param is inside otherCurve interval check
 
@@ -6539,7 +6541,9 @@ SmBoolean bDebugMe = FALSE ;
                                                           //      FALSE = use internal heuristics to decide when to merge and when to insert
                                                           //      default:[FALSE]
             bForceInsertion = FALSE ;
-            if (!bInsertionMade) SER(SM_ERR);
+            // WASMLib: (put together with an end it turned out to be at, not put in: this step looks with the tolerance of the
+            //   thing the curve lies on, FindInterval above with that of the point. Nothing is lost, as when FindInterval says
+            //   so itself, and the check below lines the two up; it was an error, and whole booleans were refused over it)
 
           } // end OtherCurve param is inside ThisCurve interval check
 
@@ -9293,7 +9297,9 @@ SmStatus SmCurveClassification::IntersectUVDiscontinuties
       // build the line
       SmLine *pBdryCurve = NULL ;
       SmStatus sRtn = SmLine::CreateLineSegment(crContext, 2, sStartPoint, sEndPoint, pBdryCurve) ;
-      SM_ASSERT(sRtn == SM_SUCCESS) ;
+      // WASMLib: a surface with no width one way (a round come to nothing) has no such line, and this went on with none: it read
+      // address 0
+      if(sRtn != SM_SUCCESS || pBdryCurve == NULL) { return(sRtn != SM_SUCCESS ? sRtn : SM_ERR) ; }
       SM_ASSERT(pBdryCurve->GetDim() == 2) ;
 
       // save the line
@@ -18916,6 +18922,47 @@ SmStatus SmCurveClassification::MergeIntervals
 } // end SmCurveClassification::MergeIntervals
 
 /*******************************************************************//**
+PURPOSE: WASMLib: does a curve leave a corner of a face, or a place on an edge of it, along one of the face's own edges there?
+
+NOTES: Which side of an edge it is on can't be told from how it sets off, then. The end of a rounded inside corner touches both
+     of the edges it runs into: a small one, 0.3 mm on a part good to 0.00026, was taken to be off the face from both its ends, so
+     the face wasn't cut along it and the round came back as five loose faces beside the part as it was.
+***********************************************************************/
+static SmBoolean wl_LeavesAlongEdge
+  (const SmCurve               & crCurve,   // in : the curve (3d)
+   double                        dAt,       // in : where it touches the face's edge or corner
+   double                        dOther,    // in : the other end of the stretch
+   const SmPointClassification & crClass,   // in : what it touches there
+   const SmFace                * cpFace)    // in : the face
+{
+  if (crCurve.GetDim() != 3) return FALSE;
+  const SmExtent1d sIvl(smos_Min(dAt,dOther),smos_Max(dAt,dOther)) ;
+  SmPoint3d aAt[2], q; if (crCurve.Evaluate(dAt,1,dOther < dAt,aAt,TRUE) != SM_SUCCESS) return FALSE;
+  SmVector3d vOut = aAt[1]; if (dOther < dAt) vOut = -vOut;
+  if (vOut.LengthSquared() < SM_EFF_ZERO_SQ) return FALSE;
+  vOut.Unitize();
+  SmTArray<SmEdge*> aEdges;
+  if (crClass.GetPointClass() == SM_PC_EDGE) { aEdges.Add((SmEdge*)crClass.GetObject()); }
+  else if (crClass.GetPointClass() == SM_PC_VERTEX) { ((SmVertex*)crClass.GetObject())->GetEdges(aEdges); }
+  for (ULONG i=0; i<aEdges.GetSize(); i++)
+    {
+      SmEdge *pE = aEdges[i]; if (!pE || !pE->GetCurve() || pE->GetCurve()->GetDim() != 3) continue;
+      SmTArray<SmFace*> aFaces; pE->GetFaces(aFaces); ULONG lAt; if (!aFaces.FindElement((SmFace*)cpFace,lAt)) continue;
+      const SmExtent1d sE = pE->GetInterval();
+      for (int j=0; j<2; j++) // (from a corner: the way the edge goes from there; from halfway along it, either way)
+        {
+          double dE = j ? sE.GetMax() : sE.GetMin(); SmPoint3d aE[2];
+          if (crClass.GetPointClass() == SM_PC_EDGE) { dE = crClass.GetTParam(); if (!sE.ContainsValue(dE,SM_EFF_ZERO)) continue; }
+          if (pE->GetCurve()->Evaluate(dE,1,j == 1,aE,TRUE) != SM_SUCCESS || aE[1].LengthSquared() < SM_EFF_ZERO_SQ) continue;
+          if (crClass.GetPointClass() == SM_PC_VERTEX && aE[0].DistanceBetween(aAt[0]) > 0.25*smos_Max(1.0e-9,pE->GetCurve()->ApproximateLength(sE,5))) continue;
+          SmVector3d vE = aE[1]; vE.Unitize(); if (j) vE = -vE;
+          if (vE.Dot(vOut) > 0.9994) return TRUE; // (2 degrees)
+        }
+    }
+  return FALSE;
+}
+
+/*******************************************************************//**
 PURPOSE: Given an interval known to lie on a Face classify it 
          relative to the tgtFace and its composite Face siblings.
 
@@ -19228,6 +19275,25 @@ SmBoolean bDebugThisFaceIndx = FALSE ; // if(    (bDebugThisFaceIndx || bDebugAl
   //                bDoPointClassify = TRUE;
   //              }
   //          } // end Possible Classification problem check
+
+      // WASMLib: where neither end can tell (the curve sets off along an edge of the face, or doesn't touch it there), a place halfway does
+      if (   bDoPointClassify
+          && (bDidMin || bDidMax)
+          && (!bDidMin || wl_LeavesAlongEdge(*m_cpCurve,rCurveInterval.m_vInterval.GetMin(),rCurveInterval.m_vInterval.GetMax(),rCurveInterval.m_vStart,pCurrFace))
+          && (!bDidMax || wl_LeavesAlongEdge(*m_cpCurve,rCurveInterval.m_vInterval.GetMax(),rCurveInterval.m_vInterval.GetMin(),rCurveInterval.m_vEnd,pCurrFace)))
+        {
+          SmPoint3d sHalf ;
+          SmPointClassification sHalfClass(sSrcZoneTol3d, m_cpContext) ;
+          if (   m_cpCurve->EvaluatePoint(rCurveInterval.m_vInterval.Evaluate(0.4567),sHalf) == SM_SUCCESS
+              && pCurrFace->Point3DClassify(sHalf,sSrcZoneTol3d,TRUE,sHalfClass) == SM_SUCCESS
+              && (sHalfClass.GetPointClass() == SM_PC_FACE || sHalfClass.GetPointClass() == SM_PC_UNKNOWN))
+            {
+              const SmBoolean bIn = (sHalfClass.GetPointClass() == SM_PC_FACE) ;
+              if (bDidMin) { bInsideMin = bIn ; }
+              if (bDidMax) { bInsideMax = bIn ; }
+              bPossibleProblemStart = bPossibleProblemEnd = FALSE ;
+            }
+        }
 
       // 4. Do a PointClassification when interval couldn't be classified through endPoint classifications
       if (   bDoPointClassify  // asked to classify by point classification if we have to

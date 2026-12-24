@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+// Changed by WASMLib (https://github.com/au12/WASMLib): each change is marked "WASMLib:" below and listed in
+// smlib/README.md.
 
 /*******************************************************************//**
 * FILE NAME --- SmCone.cpp
@@ -2585,6 +2587,35 @@ SmStatus sm_TotalCoincidenceChecker(
 }  // end static sm_TotalCoincidenceChecker
 
 
+// WASMLib: does any part of a line along a cylinder, from crBot to crTop, lie in a part of the cylinder given as a NURB
+// domain? The line is one value of the angle, so in the domain's own terms it's a straight piece along one side: that
+// piece's box against the domain. Where the surface closes on itself the angle can be read at either end.
+static SmBoolean wl_LineInDomain(const SmCone & crCyl, const SmExtent2d & crDomain, const SmPoint3d & crBot, const SmPoint3d & crTop)
+{
+  const SmAxis2Placement & crFrame = crCyl.GetPosition();
+  const SmVector3d sAxis = crFrame.GetZAxis();
+  const SmPoint3d  sMid  = crBot + 0.5 * (crTop - crBot);
+  // the angle at half height, clear of the cylinder's own ends
+  SmPoint2d sStep; SmLocationType eLoc;
+  crCyl.STEPInversion(crCyl.GetSTEPUVDomain(), sMid, SM_EFF_ZERO * (1.0 + sMid.GetMaxDimension()), sStep, eLoc);
+  if(eLoc == SM_LT_EXTERIOR) { return FALSE; }
+  SmPoint2d sLo, sHi;
+  crCyl.ConvertUVFromSTEPToNURBS(SmPoint2d(sStep.x, (crBot - crFrame.GetOriginRef()).Dot(sAxis)), sLo);
+  crCyl.ConvertUVFromSTEPToNURBS(SmPoint2d(sStep.x, (crTop - crFrame.GetOriginRef()).Dot(sAxis)), sHi);
+  const SmExtent2d sNat = crCyl.GetNaturalUVDomain();
+  auto bMeets = [](double a, double b, double dMin, double dMax, double dNatMin, double dNatMax, SmBoolean bClosed) -> SmBoolean
+    {
+      const double dZero = SM_EFF_ZERO * (1.0 + smos_Fabs(dNatMax - dNatMin));
+      if(smos_Max(a, b) >= dMin - dZero && smos_Min(a, b) <= dMax + dZero) { return TRUE; }
+      if(!bClosed || smos_Fabs(a - b) > dZero) { return FALSE; }
+      // on the seam: the same line at the other end of the turn
+      const double dOther = smos_Fabs(a - dNatMin) <= dZero ? dNatMax : smos_Fabs(a - dNatMax) <= dZero ? dNatMin : a;
+      return dOther >= dMin - dZero && dOther <= dMax + dZero;
+    };
+  return    bMeets(sLo.x, sHi.x, crDomain.GetMin().x, crDomain.GetMax().x, sNat.GetMin().x, sNat.GetMax().x, crCyl.IsClosed(sNat, SM_SP_U))
+         && bMeets(sLo.y, sHi.y, crDomain.GetMin().y, crDomain.GetMax().y, sNat.GetMin().y, sNat.GetMax().y, crCyl.IsClosed(sNat, SM_SP_V));
+}
+
 /*******************************************************************//**
 PURPOSE: Find intersection curve(s) of this with other cone
 
@@ -2952,26 +2983,15 @@ SmBoolean bDebugMe = FALSE;
               double          dLineScale = 1.0;
               SmBSplineCurve *pBSCurve   = NULL ;
 
-              // get NurbUV values for intersection Point to check that linePoint is in both cone domains
-              double dScaledZero = SM_EFF_ZERO * (1.0 + sLinePt.GetMaxDimension()) ;
-              SmPoint2d      sThisStepUV, sOtherStepUV ;
-              SmPoint2d      sThisNurbUV, sOtherNurbUV ;
-              SmLocationType eThisLoc, eOtherLoc ;
-              STEPInversion(m_vAnalUVDomain, sLinePt, dScaledZero, 
-                            sThisStepUV, eThisLoc) ; 
-              crOtherCone.STEPInversion(crOtherCone.m_vAnalUVDomain, sLinePt, dScaledZero, 
-                                        sOtherStepUV, eOtherLoc) ;
-              if(   eThisLoc  == SM_LT_EXTERIOR
-                 || eOtherLoc == SM_LT_EXTERIOR)
+              // skip lines no part of which lies in both cone domains
+              // WASMLib: the whole line is held against the domains. Its lowest point alone was, and a wall trimmed shorter
+              // than the surface under it (as every wall is after a fillet) lost its crossings with a parallel cylinder:
+              // a hole over another hole then took the whole part away, or failed.
+              const SmPoint3d sLineTop = sLinePt + (dMax-dMin) * sConeAxis;
+              if(   !wl_LineInDomain(*this,       crUVDomain,      sLinePt, sLineTop)
+                 || !wl_LineInDomain(crOtherCone, crOtherUVDomain, sLinePt, sLineTop))
                  { continue ; }
-              ConvertUVFromSTEPToNURBS(sThisStepUV,  sThisNurbUV) ; 
-              crOtherCone.ConvertUVFromSTEPToNURBS(sOtherStepUV, sOtherNurbUV) ;
 
-              // skip Points whose NurbUV values are outside of their surface UVDomains
-              if(   !crUVDomain.ContainsPoint2d     (sThisNurbUV,  SM_EFF_ZERO)
-                 || !crOtherUVDomain.ContainsPoint2d(sOtherNurbUV, SM_EFF_ZERO))
-                 { continue ; }  
-                  
               // when cones only overlap at a point
               if (dMax-dMin < dTol) 
                 {

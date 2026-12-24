@@ -1,7 +1,7 @@
 // A STEP writer (ISO 10303-21, AP214 "automotive_design"): SMLib has none of its own — usd-brep exchanges B-reps through
 // USD and OpenCascade — so this writes SMLib's Breps out directly. Planes, cylinders, cones, spheres and tori are
-// written as such; lines, circles and ellipses too; everything else as (rational) B-splines from SMLib's own control
-// nets. A Brep with geometry that has no B-spline form of its own (offset or blend surfaces, curves on surfaces) is
+// written as such, however SMLib holds them (geom.h, plain_of: a revolve's side, a spline that is one); lines, circles
+// and ellipses too; everything else as (rational) B-splines from SMLib's own control nets. A Brep with geometry that has no B-spline form of its own (offset or blend surfaces, curves on surfaces) is
 // written from a copy turned to NURBS first.
 #include "wl.h"
 #include "geom.h"
@@ -19,6 +19,7 @@
 
 #include <cstdio>
 #include <ctime>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -59,7 +60,7 @@ template <class F> std::string list(size_t n, F f) {
 bool writable(const SmSurface* s) {
     switch (s->GetType()) {
         case SmPlane_TYPE: case SmCylinder_TYPE: case SmCone_TYPE: case SmSphere_TYPE: case SmTorus_TYPE: return true;
-        default: return dynamic_cast<const SmBSplineSurface*>(s) != nullptr;
+        default: return dynamic_cast<const SmBSplineSurface*>(s) != nullptr || plain_of(s).kind != Plain::NONE;
     }
 }
 bool writable(const SmCurve* c) { return c && dynamic_cast<const SmBSplineCurve*>(c) != nullptr; }
@@ -152,6 +153,24 @@ public:
                 break;
             }
             default: {
+                // (a cylinder that a revolve made, or an import brought in as a spline, is a cylinder all the same)
+                const Plain p1 = plain_of(s);
+                if (p1.kind != Plain::NONE) {
+                    const int at = axis(p1.o, p1.z, p1.x);
+                    const SmVector3d d0 = q - p1.o;
+                    switch (p1.kind) {
+                        case Plain::FLAT: id = add("PLANE(''," + ref(at) + ")"); nat = p1.z; break;
+                        case Plain::CYLINDER: id = add("CYLINDRICAL_SURFACE(''," + ref(at) + "," + R(p1.R) + ")"); nat = radial(q, p1.o, p1.z); break;
+                        case Plain::CONE: {
+                            id = add("CONICAL_SURFACE(''," + ref(at) + "," + R(p1.R) + "," + R(p1.half) + ")");
+                            nat = unit(radial(q, p1.o, p1.z) * std::cos(p1.half) - p1.z * std::sin(p1.half));
+                            break;
+                        }
+                        case Plain::BALL: id = add("SPHERICAL_SURFACE(''," + ref(at) + "," + R(p1.R) + ")"); nat = unit(d0); break;
+                        default: id = add("TOROIDAL_SURFACE(''," + ref(at) + "," + R(p1.R) + "," + R(p1.r) + ")"); nat = unit(d0 - radial(q, p1.o, p1.z) * p1.R); break;
+                    }
+                    break;
+                }
                 const SmBSplineSurface* bs = dynamic_cast<const SmBSplineSurface*>(s);
                 if (!bs) throw std::runtime_error("STEP: a surface with no B-spline form");
                 id = spline(bs);
@@ -161,7 +180,7 @@ public:
                 double d = 0;
                 wl::check(SmApiSurfaceClosestPoint(s, q, cp, uvs, d), "SmApiSurfaceClosestPoint");
                 SmVector3d p, du, dv;
-                wl::check(SmApiEvaluateSurfaceDerivatives(s, uvs[0], p, du, dv), "SmApiEvaluateSurfaceDerivatives");
+                wl::check(SmApiEvaluateSurfaceDerivatives(s, wlg::in_domain(s, uvs[0]), p, du, dv), "SmApiEvaluateSurfaceDerivatives");
                 nat = unit(cross(du, dv));
             }
         }
@@ -257,6 +276,21 @@ public:
         }
         const SmBSplineCurve* bs = dynamic_cast<const SmBSplineCurve*>(c);
         if (!bs) throw std::runtime_error("STEP: a curve with no B-spline form");
+        // (a spline that's a straight line or a circle's arc is written as one)
+        const SmVector3d ab = r.b - r.a;
+        const double size = std::max(1.0, len(ab));
+        SmPoint3d lp; SmVector3d lv;
+        double a0 = 0, a1 = 0;
+        if (len(ab) > 1e-6 && bs->IsLine(12, 1e-9 * size, lp, lv)) {
+            same = true;
+            const int v = add("VECTOR(''," + ref(dir(ab)) + "," + R(len(ab)) + ")");
+            return add("LINE(''," + ref(point(r.a)) + "," + ref(v) + ")");
+        }
+        if (bs->IsArc(24, 1e-9 * size, pl, a, a0, a1) && a > 1e-6 && a < 1e5) {
+            const SmVector3d o = pl.GetOrigin(), z = unit(pl.GetZAxis());
+            same = dot(cross(z, pm - o), te) > 0;
+            return add("CIRCLE(''," + ref(axis(pl)) + "," + R(a) + ")");
+        }
         same = r.t1 >= r.t0;
         return spline(bs);
     }
@@ -321,7 +355,9 @@ public:
      * One Brep: a MANIFOLD_SOLID_BREP per solid (a BREP_WITH_VOIDS when there are hollows inside it), or, not a solid, a
      * SHELL_BASED_SURFACE_MODEL per shell. A face goes with the shell on its material side: SMLib's upward faceuse is
      * on whichever side the surface's normal points to, so on a hole's wall it's in the solid's shell and on the outside
-     * faces in the infinite region's — grouping by it split a plate from its hole.
+     * faces in the infinite region's — grouping by it split a plate from its hole. And skins that meet at a corner only (a
+     * hollow cone whose tip just reaches the outside) are one shell to SMLib, and two in a file: read as one, the hollow
+     * was a solid of its own (up to v0.27).
      */
     std::vector<int> body(const SmBrep* b, const std::string& name, bool solid) {
         SmTArray<SmFace*> all;
@@ -332,17 +368,35 @@ public:
             return !r || r == inf || r->IsVoid() == TRUE;
         };
         struct Shell { std::vector<const SmFace*> faces; const SmRegion* solid = nullptr; bool outer = true; };
-        std::vector<const SmShell*> order;
-        std::unordered_map<const SmShell*, Shell> by;
+        // which faces hang together by their edges (each one's first), and the shell each is in on its material side
+        std::vector<int> root(all.GetSize());
+        std::function<int(int)> top = [&](int i) { return root[i] == i ? i : root[i] = top(root[i]); };
+        std::vector<const SmFaceuse*> sides(all.GetSize(), nullptr);
+        {
+            std::unordered_map<const SmEdge*, std::vector<int>> at;
+            for (ULONG i = 0; i < all.GetSize(); ++i) {
+                root[i] = int(i);
+                const SmFaceuse* up = all[i]->GetUpwardFaceuse();
+                const SmFaceuse* mate = up ? up->GetMate() : nullptr;
+                sides[i] = solid && up && mate && empty(up) && !empty(mate) ? mate : up;
+                SmTArray<SmEdge*> es;
+                all[i]->GetEdges(es);
+                for (ULONG k = 0; k < es.GetSize(); ++k) at[es[k]].push_back(int(i));
+            }
+            const auto shellOf = [&](int i) { return sides[i] ? sides[i]->GetShell() : nullptr; };
+            for (const auto& [e, l] : at) for (int a : l) for (int b : l) if (a < b && shellOf(a) == shellOf(b)) { const int x = top(a), y = top(b); if (x != y) root[std::max(x, y)] = std::min(x, y); }
+        }
+        std::vector<int> order;
+        std::unordered_map<int, Shell> by;
+        std::unordered_map<const SmShell*, int> firstIn;   // (a surface that's no solid: a shell each)
         for (ULONG i = 0; i < all.GetSize(); ++i) {
-            const SmFaceuse* up = all[i]->GetUpwardFaceuse();
-            const SmFaceuse* mate = up ? up->GetMate() : nullptr;
-            const SmFaceuse* in = solid && up && mate && empty(up) && !empty(mate) ? mate : up;  // the material side
+            const SmFaceuse* in = sides[i];
             const SmShell* sh = in ? in->GetShell() : nullptr;
-            auto it = by.find(sh);
+            const int key = solid ? top(int(i)) : firstIn.emplace(sh, int(i)).first->second;
+            auto it = by.find(key);
             if (it == by.end()) {
-                order.push_back(sh);
-                it = by.emplace(sh, Shell()).first;
+                order.push_back(key);
+                it = by.emplace(key, Shell()).first;
                 if (solid && in && !empty(in)) {
                     it->second.solid = sh->GetRegion();
                     const SmFaceuse* out = in->GetMate();
@@ -359,19 +413,21 @@ public:
             return add("CLOSED_SHELL(''," + list(fs.size(), [&](size_t i) { return ref(fs[i]); }) + ")");
         };
         if (!solid) {
-            for (const SmShell* k : order) {
+            for (int k : order) {
                 std::vector<int> fs;
                 for (const SmFace* f : by[k].faces) fs.push_back(face(f));
                 out.push_back(add("SHELL_BASED_SURFACE_MODEL(" + S(name) + ",(" + ref(add("OPEN_SHELL(''," + list(fs.size(), [&](size_t i) { return ref(fs[i]); }) + ")")) + "))"));
             }
             return out;
         }
-        // each solid: its outer shell, then the voids inside it
-        for (const SmShell* k : order) {
+        // each solid: its outer shell, then the voids inside it. (Two that touch along an edge or at a corner share it here:
+        // each is written with its own, as a solid's edges have two faces each.)
+        for (int k : order) {
             const Shell& o = by[k];
             if (!o.outer) continue;
+            verts.clear(); edges.clear();
             std::vector<int> voids;
-            for (const SmShell* v : order)
+            for (int v : order)
                 if (!by[v].outer && by[v].solid == o.solid && o.solid)
                     voids.push_back(add("ORIENTED_CLOSED_SHELL('',*," + ref(closed(by[v], true)) + ",.F.)"));
             const int shell = closed(o, false);
@@ -379,11 +435,12 @@ public:
             else out.push_back(add("BREP_WITH_VOIDS(" + S(name) + "," + ref(shell) + "," + list(voids.size(), [&](size_t i) { return ref(voids[i]); }) + ")"));
         }
         // a void with no outer shell found for it (not expected): a solid of its own, as before
-        for (const SmShell* v : order) {
+        for (int v : order) {
             const Shell& sh = by[v];
             if (sh.outer) continue;
             bool placed = false;
-            for (const SmShell* k : order) placed |= by[k].outer && by[k].solid == sh.solid && sh.solid;
+            for (int k : order) placed |= by[k].outer && by[k].solid == sh.solid && sh.solid;
+            if (!placed) verts.clear(), edges.clear();
             if (!placed) out.push_back(add("MANIFOLD_SOLID_BREP(" + S(name) + "," + ref(closed(sh, false)) + ")"));
         }
         return out;
@@ -402,6 +459,19 @@ public:
 };
 
 /** every face's surface and every edge's curve can be written as it is */
+/** does every face have material on one side of it and none on the other? (Solids that touch along an edge or at a corner do,
+ *  though SMLib says such a Brep is no manifold solid: written as a surface, until v0.28.) */
+bool all_skin(const SmBrep* b) {
+    SmTArray<SmFace*> fs;
+    b->GetFaces(fs);
+    const SmRegion* inf = b->GetInfiniteRegion();
+    const auto empty = [&](const SmFaceuse* u) { const SmRegion* r = u && u->GetShell() ? u->GetShell()->GetRegion() : nullptr; return !r || r == inf || r->IsVoid() == TRUE; };
+    for (ULONG i = 0; i < fs.GetSize(); ++i) {
+        const SmFaceuse* u = fs[i]->GetUpwardFaceuse();
+        if (!u || !u->GetMate() || empty(u) == empty(u->GetMate())) return false;
+    }
+    return fs.GetSize() > 0;
+}
 bool all_writable(const SmBrep* b) {
     SmTArray<SmFace*> fs;
     SmTArray<SmEdge*> es;
@@ -412,6 +482,12 @@ bool all_writable(const SmBrep* b) {
     return true;
 }
 
+/** can the writer take a Brep as it is (else it writes a copy turned to B-splines)? */
+bool stepWritable(const val& brep) {
+    WL_BEGIN
+    return all_writable(wl::ptr<SmBrep>(brep));
+    WL_END("stepWritable")
+}
 /**
  * STEP text for these bodies: items = [{ brep, name, color?: [r, g, b] (0…1) }], one product named `product`, each
  * body a named solid (coloured when given).
@@ -438,7 +514,7 @@ val stepWrite(const val& items, const std::string& product) {
         SmBoolean solid = FALSE;
         SmApiBrepIsManifoldSolid(b, solid);
         const std::string name = wl::present(it["name"]) ? it["name"].as<std::string>() : "body";
-        const std::vector<int> bodies = w.body(b, name, solid != FALSE);
+        const std::vector<int> bodies = w.body(b, name, solid != FALSE || all_skin(b));
         reps.insert(reps.end(), bodies.begin(), bodies.end());
         val col = it["color"];
         if (wl::present(col)) {
@@ -481,4 +557,5 @@ val stepWrite(const val& items, const std::string& product) {
 
 EMSCRIPTEN_BINDINGS(wasmlib_step) {
     function("stepWrite", &stepWrite);
+    function("stepWritable", &stepWritable);
 }

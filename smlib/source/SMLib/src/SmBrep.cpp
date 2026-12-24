@@ -45,6 +45,7 @@
 #include <SmHealData.h>
 #include <SmOffsetSurface.h>
 #include <SmCopyBrepMap.h>
+#include <WlOrdered.h>
 #include <SmTopologySolver.h>
 #include <SmShape.h>
 #include <SmSurfOfRevolution.h>
@@ -5974,6 +5975,12 @@ static ULONG lDebugCount = 0 ;
       SmLoopuse * pLURad     = pEURad->GetLoopuse(); NER(pLURad);
       SmLoopuse * pLURadMate = pEURadMate->GetLoopuse(); NER(pLURadMate);
 
+      // WASMLib: an edge that one loop runs along twice the same way round (a strip of a face, nearly no width left to
+      // it, whose two sides were glued together with half a turn in it) can't be taken out: linking past it tied the loop
+      // to the edge's own Edgeuses, and they're freed below.
+      if ( pLU == pLURadMate && pLU != pLURad )
+        { SER_MSG(SM_ERR, _T("an edge used twice the same way round by one loop can't be deleted")); }
+
       // get primary faceuse and face
       SmFaceuse * pFaceuse   = pLU->GetFaceuse(); NER(pFaceuse);
       SmFace    * pFace      = pFaceuse->GetFace(); NER(pFace);
@@ -5987,6 +5994,10 @@ static ULONG lDebugCount = 0 ;
 
       // note when removed edge splits a loop
       SmBoolean bSplitLoop = ( pLU == pLURad ) ;
+
+      // WASMLib: two loops of the same face: see SmEdge::IsTopological()
+      if(!bSplitLoop && pFace == pFaceRad)
+        { SER_MSG(SM_ERR, _T("SmBrep::DeleteEdge: the edge has the same face on both sides, in two loops")) ; }
 
       // mark when face and radial face have same orientation
       SmBoolean bSameOrientationFaces = (    pLU->   GetFaceuse()->GetOrientation()
@@ -6314,6 +6325,11 @@ SmBoolean bDebugMe488 = FALSE;
                   if(bFlipFace )
                     {
                        pSurvF->FlipFaceOrientation();
+                       // WASMLib: and with that the two faces look the other way at each other than they did: the Loops
+                       // still to come over from pDelF (below) are turned over if they weren't going to be, and left if
+                       // they were. A hole in a flat face joined flush to one facing the other way (a ring in the ceiling
+                       // of a slot) went round backwards, and its area was added instead of taken off.
+                       bSameOrientationFaces = !bSameOrientationFaces;
                     }
 
 
@@ -6426,7 +6442,16 @@ SmBoolean bDebugMe488 = FALSE;
           pVU->m_tVertexuseType = SmLoopuse_TYPE;
 
           // Turn vertex into loop vertices.
-          if(   bSingleClosedLoopIsolated
+          // WASMLib: on the Loop that stays, whichever that is (below). Going by the orientation gets it wrong when both
+          // Loops are outer ones, two faces with nothing but this Edge between them: the vertex went on the Loop that was
+          // about to be deleted, and named it from then on.
+          if( bSingleClosedLoopIsolated && pSurvLU != NULL )
+            {
+              pVU->m_pSorLUorEU       = pSurvLU;
+              pSurvLU->m_tLoopuseType = SmVertexuse_TYPE;
+              pSurvLU->m_pEUorVU      = pVU;
+            }
+          else if(   bSingleClosedLoopIsolated
                && pLU->GetOrientation() == SM_OT_SAME // Outer Loop
              )
             {
@@ -6451,7 +6476,14 @@ SmBoolean bDebugMe488 = FALSE;
           SmVertexuse *pVURadMate      = pEURadMate->GetVertexuse(); NER(pVURadMate);
           pVURadMate->m_tVertexuseType = SmLoopuse_TYPE;
 
-          if(  bSingleClosedLoopIsolated
+          if( bSingleClosedLoopIsolated && pSurvLU != NULL )   // WASMLib: as above
+            {
+              SmLoopuse * pSurvLUMate     = pSurvLU->GetOtherLoopuse(); NER(pSurvLUMate);
+              pVURadMate->m_pSorLUorEU    = pSurvLUMate;
+              pSurvLUMate->m_tLoopuseType = SmVertexuse_TYPE;
+              pSurvLUMate->m_pEUorVU      = pVURadMate;
+            }
+          else if(  bSingleClosedLoopIsolated
               && pLURadMate->GetOrientation() == SM_OT_SAME
              )
             {
@@ -9124,7 +9156,7 @@ SmStatus SmBrep::CreateUVTrimCurvesParallel()
     // We temporarily cache face -> surface pointers and set to null to avoid
     // trimming surface
 
-    std::unordered_map<SmSurface*, SmObject*> sTONs;
+    WlOrderedMap<SmSurface*, SmObject*> sTONs; // WASMLib: in the order they were found, not by address (WlOrdered.h)
     for (SmEdgeuse * pEU : sEdgeuses)
     {
         SmFaceuse* pFU = pEU->GetFaceuse();
@@ -13327,6 +13359,14 @@ SmBoolean bDebugMe=FALSE;
               // crossing seams, etc.), so don't trust uv trim curves.
               if(pNewF->ComputeLoopOrientation( pNewL, eLoopOrient, NULL, TRUE  ) == SM_SUCCESS )
                 {
+                  // WASMLib: one of the two goes round the new piece and the other round the hole it leaves, so where one can't
+                  // be told the other says
+                  if(eLoopOrient == SM_OT_UNKNOWN)
+                    {
+                      SmOrientType eOther;
+                      if(pFace->ComputeLoopOrientation( pStartLoop, eOther, NULL, TRUE ) == SM_SUCCESS && eOther == SM_OT_OPPOSITE)
+                        { eLoopOrient = SM_OT_SAME; }
+                    }
                   if (eLoopOrient != SM_OT_SAME)
                     { // pNewL is inner loop swap with pFace
                       if(pFace->ComputeLoopOrientation( pStartLoop, eLoopOrient, NULL, TRUE ) == SM_SUCCESS )
@@ -14815,7 +14855,9 @@ SmStatus SmBrep::MakeFaceTopology
     SmTArray<SmEdge*> sUsedEdges(64,sEData);
 
     lNumEUUsed = 0;
-    SmShell *pKeepShell = NULL;
+    // WASMLib: a face with no edges at all, only a corner (a whole ball), keeps the shell just made for it. It was left NULL, and
+    // where that corner had edges of its own their shell was merged into nothing.
+    SmShell *pKeepShell = pShell;
 
     // increment and lock an unlocked mark
       {
@@ -24577,6 +24619,8 @@ SmStatus SmBrep::OrientTrimmedSurfaces
   SmNewMarkAndLock sMarkLock( GetContext(), SM_MT_ALLMARKS) ; // increment and lock any unlocked mark
   SmMarkType eMarkType = sMarkLock.GetMarkType() ;
 
+  double dRadius = -1.0; // WASMLib: of the sphere round the Brep, once it's asked for
+
   // Check orientation of each face
   for (ULONG i=0; i<sFaces.GetSize();i++)
     {
@@ -24625,12 +24669,7 @@ SmStatus SmBrep::OrientTrimmedSurfaces
           SmVector3d sRayVec(1.23456, 2.34567, 3.45678);
           SER(sRayVec.Unitize());
 
-          // Brep BoundingBox and BoundingSphere
-          SmExtent3d sBrepBBox;
-          SER(CalculateBoundingBox(sBrepBBox, TRUE));
           SmPoint3d sPnt;
-          double dRadius;
-          sBrepBBox.ComputeSphereBound(sPnt, dRadius);
 
           SmSurface *pSurface = pFace->GetSurface();
           SmFaceuse *pFU      = pFace->GetUpwardFaceuse();
@@ -24679,6 +24718,17 @@ SmStatus SmBrep::OrientTrimmedSurfaces
               continue; // get next face
 
             } // end face bounds two Regions check
+
+          // Brep BoundingBox and BoundingSphere
+          // WASMLib: worked out once, and only when a ray is going to be sent (it was done for each face of a closed solid too,
+          // that needs none: every vertex and every edge of the part each time)
+          if ( dRadius < 0.0 )
+            {
+              SmExtent3d sBrepBBox;
+              SER(CalculateBoundingBox(sBrepBBox, TRUE));
+              SmPoint3d sMiddle;
+              sBrepBBox.ComputeSphereBound(sMiddle, dRadius);
+            }
 
           // Check orientation of this face
 
@@ -25113,6 +25163,8 @@ NOTES:
   If the test point is not on a boundary element, it is
   classified to a REGION using SmBrep::RayFire.
 ***********************************************************************/
+SmBoolean wl_HitsWorkedOut(const SmSurface * pSurface) ; // WASMLib: (SmSurface.cpp)
+
 SmStatus SmBrep::Point3DClassify
  (const SmPoint3d       & cr3DPointToClassify,       // in : point to classify
   SmZoneTol3d             sPointZoneTol3d,           // in : ZoneTol3d for PointToClassify
@@ -25181,74 +25233,63 @@ SmStatus SmBrep::Point3DClassify
     }
 
   // Now do a ray fire to determine which region this lies in - no mark increments
-  // // Fire 3 rays just to make sure we get consistent answers
-  // Note, RayFire() works better now, the results should be consistent.
-  // Fire extra rays only if the first rays fail.
-  // [bd Jan 07]
-  SmRegion * pRegion;
-  SmPointClassification sPC(sPointZoneTol3d, GetContext()) ;
-
-  // Try X-Dir RayFire directions - no mark increments
-  if (RayFire(cr3DPointToClassify,SmVector3d(1,0,0),sPointZoneTol3d,pRegion,sPC) != SM_SUCCESS) 
+  // WASMLib: rays askew to X, Y and Z, which parts are built along (a ray along X runs down edges and grazes round
+  // faces all the time), and an answer taken only from a clean hit: a face, and not at a glance. Otherwise another way.
+  // A ray that hits nothing is asked for again another way, as a hit can be missed. Where no ray is clean, what most said.
+  // Where there's a face a line's hits have to be searched for on, a hit in front of the one found can have been missed as well (one
+  // ray in some five thousand): two clean ones have to say the same.
+  static const double adWay[7][3] = { {  0.2143, -0.8317,  0.5123 }, { -0.6113,  0.7207,  0.3271 }, {  0.5377,  0.2831,  0.7945 },
+                                      {  0.7411, -0.3307, -0.5843 }, { -0.3779, -0.5511, -0.7439 }, {  0.8923,  0.3947,  0.2191 },
+                                      { -0.1597,  0.4673, -0.8695 } } ;
+  SmRegion * pRegion = NULL ;
+  SmRegion * apSaid[7] ;
+  int        aiSaid[7] ;
+  int        aiClean[7] ;
+  int        iSaid = 0 ;
+  int        iNeed = 1 ;
+  // (and never fatter than the part's own tolerance, however far off the skin still counts as on it: a ray that passed 0.0007 mm
+  // clear of a corner was taken to have hit the wall beside it)
+  const double dOwnTol = GetTolerance() ;
+  const SmZoneTol3d sRayTol(smos_Min((double)sPointZoneTol3d, smos_Max(dOwnTol, 1e-6))) ;
+  {
+    SmFace * sFData[64] ;
+    SmTArray<SmFace*> sFaces(64, sFData) ;
+    GetFaces(sFaces) ;
+    for(ULONG ii=0; ii<sFaces.GetSize() && iNeed == 1; ii++)
+      { if(!wl_HitsWorkedOut(sFaces[ii]->GetSurface())) { iNeed = 2 ; } }
+  }
+  for(int iWay=0; iWay<7 && pRegion==NULL; iWay++)
     {
-      if (RayFire(cr3DPointToClassify,SmVector3d(-1,0,0),sPointZoneTol3d,pRegion,sPC) != SM_SUCCESS) 
+      SmVector3d sWay(adWay[iWay][0], adWay[iWay][1], adWay[iWay][2]) ;
+      sWay.Unitize() ;
+      SmRegion * pThis = NULL ;
+      SmPointClassification sPC(sRayTol, GetContext()) ;
+      if(RayFire(cr3DPointToClassify, sWay, sRayTol, pThis, sPC) != SM_SUCCESS || pThis == NULL)
+        { continue ; }
+      int iClean = 0 ; // how many like it are enough
+      if(sPC.GetPointClass() == SM_PC_FACE)
         {
-          pRegion = NULL;
+          SmVector3d sNormal ;
+          const SmFace * pHit = sPC.GetFaceObject() ;
+          if(   pHit != NULL && pHit->GetSurface() != NULL
+             && pHit->GetSurface()->EvaluateNormal(sPC.GetUVParam(), TRUE, TRUE, sNormal) == SM_SUCCESS
+             && smos_Fabs(sNormal.Dot(sWay)) > 0.05 * sNormal.Length())
+            { iClean = iNeed ; }
         }
+      else if(sPC.GetPointClass() == SM_PC_UNKNOWN)
+        { iClean = 2 ; }
+      int iAt = 0 ;
+      while(iAt < iSaid && apSaid[iAt] != pThis) { iAt++ ; }
+      if(iAt == iSaid) { apSaid[iSaid] = pThis ; aiClean[iSaid] = 0 ; aiSaid[iSaid++] = 0 ; }
+      aiSaid[iAt]++ ;
+      if(iClean > 0 && ++aiClean[iAt] >= iClean) { pRegion = pThis ; }
     }
-
-  // Try Y-Dir RayFire directions - no mark increments
-  if(pRegion == NULL )
+  if(pRegion == NULL)
     {
-      // Try other RayFire directions - no mark increments
-      if (RayFire(cr3DPointToClassify,SmVector3d(0,1,0),sPointZoneTol3d,pRegion,sPC) != SM_SUCCESS) 
-        {
-          if (RayFire(cr3DPointToClassify,SmVector3d(0,-1,0),sPointZoneTol3d,pRegion,sPC) != SM_SUCCESS) 
-            {
-              pRegion = NULL;
-            }
-        }
+      int iMost = 0 ;
+      for(int iAt=0; iAt<iSaid; iAt++)
+        { if(aiSaid[iAt] > iMost) { iMost = aiSaid[iAt] ; pRegion = apSaid[iAt] ; } }
     }
-
-  // Try Z-Dir RayFire directions - no mark increments
-  if(pRegion == NULL )
-    {
-      // Try other RayFire directions - no mark increments
-      if (RayFire(cr3DPointToClassify,SmVector3d(0,0,1),sPointZoneTol3d,pRegion,sPC) != SM_SUCCESS) 
-        {
-          if (RayFire(cr3DPointToClassify,SmVector3d(0,0,-1),sPointZoneTol3d,pRegion,sPC) != SM_SUCCESS) 
-            {
-              pRegion = NULL;
-            }
-        }
-    }
-
-//  if (pReg1 != pReg2 || pReg1 != pReg3) {
-//      SmVector3d sVec(1,1,1);
-//      SER(sVec.Unitize());
-//      if (RayFire(cr3DPointToClassify,sVec,pReg1,sPC) != SM_SUCCESS) {
-//          sVec = - sVec;
-//          if (RayFire(cr3DPointToClassify,sVec,pReg1,sPC) != SM_SUCCESS) {
-//              pReg1 = NULL;
-//          }
-//      }
-//      sVec.Set(1,2,3);
-//      if (RayFire(cr3DPointToClassify,sVec,pReg2,sPC) != SM_SUCCESS) {
-//          sVec = - sVec;
-//          if (RayFire(cr3DPointToClassify,sVec,pReg2,sPC) != SM_SUCCESS) {
-//              pReg2 = NULL;
-//          }
-//      }
-//      sVec.Set(1,3,2);
-//      if (RayFire(cr3DPointToClassify,sVec,pReg3,sPC) != SM_SUCCESS) {
-//          sVec = - sVec;
-//          if (RayFire(cr3DPointToClassify,sVec,pReg3,sPC) != SM_SUCCESS) {
-//              pReg3 = NULL;
-//          }
-//      }
-//
-//      if (pReg2 == pReg3) pReg1 = pReg2;
-//  }
 
   if (pRegion == NULL) 
   { SER( SM_ERR) ; }
@@ -25747,17 +25788,11 @@ SmStatus SmBrep::RayFire
    double                * pOptAnswerLimit)   // in : max distance searched for intersections, NULL to ignore
  const
 {
-  // get Brep BoundingBox and BoundingSphere
-  SmExtent3d sBBox;
-  SER(CalculateBoundingBox(sBBox));
-  SmPoint3d sSphCenter;
-  double dSphRadius;
-  sBBox.ComputeSphereBound(sSphCenter,dSphRadius);
-
   // let sVecs[0] = unit ray direction
-  SmPoint3d sRayEnd = crRayStartPoint + (2.0 * dSphRadius) * crRayVector;
+  // WASMLib: from the direction alone. It went by way of a point two radii of the Brep's bounding sphere along the ray,
+  // and working out that box, face by face and edge by edge, was four fifths of the time a point took to classify.
   SmVector3d sVecs[2];
-  sVecs[0] = sRayEnd - crRayStartPoint;
+  sVecs[0] = crRayVector;
   SER(sVecs[0].Unitize());
 
   // cast ray through Brep
@@ -25781,8 +25816,7 @@ SmBoolean bDebugMe = FALSE;
       smgfx_Erase();
       smgfx_SetLook(1,2, 0,0,1); Draw(TRUE) ; sm_GraphicsLoop() ;
       smgfx_SetLook(4,6, 1,0,0); crRayStartPoint.Draw(); sm_GraphicsLoop() ;
-      smgfx_SetLook(4,6, 0,1,0); sRayEnd.Draw(); sm_GraphicsLoop() ;
-      smgfx_SetLook(1,2, 1,0,1); ((2.0 * dSphRadius) * crRayVector).Draw(&crRayStartPoint); sm_GraphicsLoop() ;
+      smgfx_SetLook(1,2, 1,0,1); crRayVector.Draw(&crRayStartPoint); sm_GraphicsLoop() ;
       smgfx_SetLook(3,4, 1,0,0); sSolutions.Draw() ; sm_GraphicsLoop() ;
       sm_GraphicsLoop();
     }
@@ -25805,25 +25839,19 @@ SmBoolean bDebugMe = FALSE;
       for (ULONG ii=1; ii<sSolutions.GetSize(); ii++)
         {
           SmSolution & rThisSol = sSolutions[ii];
-          double dScaledZero = SM_EFF_ZERO_SQRT * 100.0 * (1.0 + dSphRadius);
-          if(rThisSol.m_vStart.m_dSolutionValue - sBestSol.m_vStart.m_dSolutionValue < dScaledZero )
+          // WASMLib: the nearest hit, by its distance along the ray. A nearer face used to lose to an edge hit further on
+          // (the difference was tested without its sign), and what was left was settled by m_vStart[0], a hit's place on its
+          // own face and not along the ray: one point in two hundred came out on the wrong side.
+          const double dFurther = rThisSol.m_vStart.m_dSolutionValue - sBestSol.m_vStart.m_dSolutionValue ;
+          const double dSame    = 10.0 * smos_Max((double)sRayZoneTol3d, SM_EFF_ZERO_SQRT * (1.0 + crRayStartPoint.Length() + smos_Fabs(sBestSol.m_vStart.m_dSolutionValue))) ;
+          if(dFurther < -dSame)
+            { sBestSol = rThisSol ; }
+          else if(dFurther <= dSame)
             {
-              // Hit the same thing take the lowest dimensional element
-              // -- it is the one with the lowest number of variables
-              // If there is a tie just use the start value below.
-              if (rThisSol.m_lNumVariables < sBestSol.m_lNumVariables)
-                {
-                  sBestSol = rThisSol;
-                  continue;
-                }
-              if (rThisSol.m_lNumVariables > sBestSol.m_lNumVariables)
-                {
-                  continue;
-                }
-            }
-          if (rThisSol.m_vStart[0] < sBestSol.m_vStart[0])
-            {
-              sBestSol = rThisSol;
+              // the same place: the lowest dimensional element (the one with the fewest variables), else the nearer
+              if(   rThisSol.m_lNumVariables <  sBestSol.m_lNumVariables
+                 || (rThisSol.m_lNumVariables == sBestSol.m_lNumVariables && dFurther < 0.0))
+                { sBestSol = rThisSol ; }
             }
         } // end for every solution after the first.
 
@@ -27354,8 +27382,14 @@ SmStatus SmBrep::SqueezeEdge
           // Was previously based on ordering in sEdgeuses
           // No, don't skip anything, have to do both, or there will be stale pointers
           // in the Mate Loopuse. [Bug_230221]
-          if(  bStrutStart
-              && bStrutEnd
+          // WASMLib: but once for each Loopuse: both of its Edgeuses come by here, and the vertex was left with two
+          // Vertexuses on it. The first Edge to be joined to the vertex took one of them away with the Loopuse, and the
+          // other went on naming it after it was freed. And only when there's nothing else in the loop: one that runs along
+          // the edge three times (faces glued to one another there) has it on both sides of one of its uses too.
+          SmBoolean bLone = bStrutStart && bStrutEnd && !pEU->GetLoopuse()->IsVertexLoopuse();
+          for ( SmEdgeuse *pNext = pEUCCW ; bLone && pNext != pEU ; pNext = pNext->GetCCWEdgeuse() )
+            { if ( pNext->GetEdge() != pEdgeToSqueeze ) { bLone = FALSE; } }
+          if( bLone
            // && !pEU->IsMarked(eMarkType)  // Don't skip anything.
              )
             {
